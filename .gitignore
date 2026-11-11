@@ -1,0 +1,6 @@
+/target
+/dist
+/data/dataset.csv
+*.log
+/data/sonicmaster/
+/data/sonicmaster-labels.csv

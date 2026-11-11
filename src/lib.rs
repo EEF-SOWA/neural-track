@@ -1,0 +1,604 @@
+#![allow(semicolon_in_expressions_from_non_local_macros, clippy::field_reassign_with_default)]
+//! Neural Master -- an AI-assisted mastering plugin built on nih-plug.
+//!
+//! The "AI" is a small MLP compiled into the binary. Every 200 ms the plugin measures the input
+//! signal, runs inference on the audio thread (no allocation, no network) and blends the result
+//! into the mastering chain's smoothed targets. Manual parameters and host automation remain in
+//! control: AI strength is a crossfade between the two sets of values.
+
+use nih_plug::prelude::*;
+use nih_plug_egui::EguiState;
+use neural_master_dsp::{
+    Analyzer, ChainParams, GainMatch, MasteringChain, Model, Settings, LOOKAHEAD_SAMPLES,
+};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
+mod editor;
+mod spectrum;
+
+const ANALYSIS_INTERVAL_MS: f32 = 200.0;
+const BYPASS_FADE_MS: f32 = 10.0;
+/// Samples kept for the GUI spectrum (power of two). The GUI reads the newest 2048 of them.
+const SCOPE_LEN: usize = 4096;
+/// Loudness history points, one per analysis interval: 150 x 200 ms = 30 s.
+const HIST_LEN: usize = 150;
+
+/// Lock-free audio -> GUI telemetry. One relaxed store per value per analysis interval / buffer.
+pub struct Telemetry {
+    pub loudness: AtomicF32,
+    pub crest: AtomicF32,
+    pub correlation: AtomicF32,
+    pub peak_in: AtomicF32,
+    pub peak_out: AtomicF32,
+    /// 4x-interpolated (true-peak) estimate, linear amplitude.
+    pub true_peak: AtomicF32,
+    /// Limiter gain, 1.0 = no reduction.
+    pub limiter_gain: AtomicF32,
+    pub low: AtomicF32,
+    pub mid: AtomicF32,
+    pub high: AtomicF32,
+    pub ai_input: AtomicF32,
+    pub ai_low: AtomicF32,
+    pub ai_mid: AtomicF32,
+    pub ai_high: AtomicF32,
+    pub ai_glue: AtomicF32,
+    pub ai_width: AtomicF32,
+    pub ai_output: AtomicF32,
+    pub ai_active: AtomicF32,
+    /// Set in `initialize`; the GUI needs it to map FFT bins to Hz.
+    pub sample_rate: AtomicF32,
+    /// Short-term loudness (LUFS-like dB) of the dry input and of the processed signal.
+    pub st_in: AtomicF32,
+    pub st_out: AtomicF32,
+    /// Gain-match trims in dB (<= 0) on the dry and on the processed path.
+    pub trim_dry_db: AtomicF32,
+    pub trim_wet_db: AtomicF32,
+    /// Post-chain mono samples for the GUI spectrum. One writer: the audio thread.
+    scope: [AtomicF32; SCOPE_LEN],
+    scope_pos: AtomicUsize,
+    /// Short-term loudness history of the dry input and of the processed signal.
+    hist_in: [AtomicF32; HIST_LEN],
+    hist_out: [AtomicF32; HIST_LEN],
+    hist_pos: AtomicUsize,
+}
+
+impl Default for Telemetry {
+    fn default() -> Self {
+        Self {
+            loudness: AtomicF32::new(-40.0),
+            crest: AtomicF32::new(0.0),
+            correlation: AtomicF32::new(0.0),
+            peak_in: AtomicF32::new(0.0),
+            peak_out: AtomicF32::new(0.0),
+            true_peak: AtomicF32::new(0.0),
+            limiter_gain: AtomicF32::new(1.0),
+            low: AtomicF32::new(0.33),
+            mid: AtomicF32::new(0.45),
+            high: AtomicF32::new(0.22),
+            ai_input: AtomicF32::new(0.0),
+            ai_low: AtomicF32::new(0.0),
+            ai_mid: AtomicF32::new(0.0),
+            ai_high: AtomicF32::new(0.0),
+            ai_glue: AtomicF32::new(0.0),
+            ai_width: AtomicF32::new(1.0),
+            ai_output: AtomicF32::new(0.0),
+            ai_active: AtomicF32::new(0.0),
+            sample_rate: AtomicF32::new(48_000.0),
+            scope: std::array::from_fn(|_| AtomicF32::new(0.0)),
+            scope_pos: AtomicUsize::new(0),
+            st_in: AtomicF32::new(-70.0),
+            st_out: AtomicF32::new(-70.0),
+            trim_dry_db: AtomicF32::new(0.0),
+            trim_wet_db: AtomicF32::new(0.0),
+            hist_in: std::array::from_fn(|_| AtomicF32::new(-70.0)),
+            hist_out: std::array::from_fn(|_| AtomicF32::new(-70.0)),
+            hist_pos: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl Telemetry {
+    fn set(&self, field: &AtomicF32, value: f32) {
+        field.store(value, Ordering::Relaxed);
+    }
+
+    fn get(field: &AtomicF32) -> f32 {
+        field.load(Ordering::Relaxed)
+    }
+
+    /// Audio thread only. The position is published per sample, so a host block of any size
+    /// cannot overwrite the window the GUI is reading (it reads 2048 of the 4096 kept).
+    fn scope_push(&self, v: f32) {
+        let pos = self.scope_pos.load(Ordering::Relaxed);
+        self.scope[pos & (SCOPE_LEN - 1)].store(v, Ordering::Relaxed);
+        self.scope_pos.store(pos.wrapping_add(1), Ordering::Release);
+    }
+
+    /// GUI thread: the newest `out.len()` samples, oldest first.
+    fn scope_read(&self, out: &mut [f32]) {
+        let start = self
+            .scope_pos
+            .load(Ordering::Acquire)
+            .wrapping_sub(out.len());
+        for (i, o) in out.iter_mut().enumerate() {
+            *o = self.scope[start.wrapping_add(i) & (SCOPE_LEN - 1)].load(Ordering::Relaxed);
+        }
+    }
+
+    /// Audio thread only: append one history point.
+    fn hist_push(&self, dry_db: f32, wet_db: f32) {
+        let pos = self.hist_pos.load(Ordering::Relaxed);
+        self.hist_in[pos % HIST_LEN].store(dry_db, Ordering::Relaxed);
+        self.hist_out[pos % HIST_LEN].store(wet_db, Ordering::Relaxed);
+        self.hist_pos.store(pos.wrapping_add(1), Ordering::Release);
+    }
+
+    /// GUI thread: the loudness history `(dry, processed)`, oldest first.
+    fn hist_read(&self) -> ([f32; HIST_LEN], [f32; HIST_LEN]) {
+        // The next slot to be written holds the oldest point.
+        let start = self.hist_pos.load(Ordering::Acquire);
+        let at = |i: usize| start.wrapping_add(i) % HIST_LEN;
+        (
+            std::array::from_fn(|i| self.hist_in[at(i)].load(Ordering::Relaxed)),
+            std::array::from_fn(|i| self.hist_out[at(i)].load(Ordering::Relaxed)),
+        )
+    }
+}
+
+#[derive(Params)]
+pub struct NeuralMasterParams {
+    #[persist = "editor-state-v2"]
+    pub editor_state: Arc<EguiState>,
+
+    #[id = "input"]
+    pub input_db: FloatParam,
+    #[id = "low"]
+    pub low_db: FloatParam,
+    #[id = "mid"]
+    pub mid_db: FloatParam,
+    #[id = "high"]
+    pub high_db: FloatParam,
+    #[id = "glue"]
+    pub glue: FloatParam,
+    #[id = "width"]
+    pub width: FloatParam,
+    #[id = "output"]
+    pub output_db: FloatParam,
+    #[id = "ceiling"]
+    pub ceiling_db: FloatParam,
+
+    #[id = "ai_assist"]
+    pub ai_assist: BoolParam,
+    #[id = "ai_strength"]
+    pub ai_strength: FloatParam,
+    #[id = "target_lufs"]
+    pub target_lufs: FloatParam,
+    #[id = "bypass"]
+    pub bypass: BoolParam,
+    #[id = "gain_match"]
+    pub gain_match: BoolParam,
+    /// Per-module bypass: the module's controls (and the AI's suggestion for them) become neutral.
+    #[id = "bypass_eq"]
+    pub bypass_eq: BoolParam,
+    #[id = "bypass_dyn"]
+    pub bypass_dyn: BoolParam,
+    #[id = "bypass_img"]
+    pub bypass_img: BoolParam,
+    #[id = "bypass_max"]
+    pub bypass_max: BoolParam,
+}
+
+fn db_param(name: &'static str, min: f32, max: f32, default: f32) -> FloatParam {
+    FloatParam::new(name, default, FloatRange::Linear { min, max })
+        .with_unit(" dB")
+        .with_step_size(0.1)
+}
+
+impl Default for NeuralMasterParams {
+    fn default() -> Self {
+        Self {
+            editor_state: EguiState::from_size(900, 700),
+            input_db: db_param("Input", -24.0, 24.0, 0.0),
+            low_db: db_param("Low shelf", -12.0, 12.0, 0.0),
+            mid_db: db_param("Mid", -12.0, 12.0, 0.0),
+            high_db: db_param("High shelf", -12.0, 12.0, 0.0),
+            glue: FloatParam::new(
+                "Glue",
+                0.0,
+                FloatRange::Linear { min: 0.0, max: 1.0 },
+            )
+            .with_value_to_string(formatters::v2s_f32_percentage(0))
+            .with_string_to_value(formatters::s2v_f32_percentage()),
+            width: FloatParam::new("Width", 1.0, FloatRange::Linear { min: 0.0, max: 2.0 }),
+            output_db: db_param("Output", -24.0, 24.0, 0.0),
+            ceiling_db: db_param("Ceiling", -12.0, 0.0, -1.0),
+            ai_assist: BoolParam::new("AI Assist", true),
+            ai_strength: FloatParam::new(
+                "AI Strength",
+                0.8,
+                FloatRange::Linear { min: 0.0, max: 1.0 },
+            )
+            .with_value_to_string(formatters::v2s_f32_percentage(0))
+            .with_string_to_value(formatters::s2v_f32_percentage()),
+            target_lufs: db_param("Target LUFS", -24.0, -8.0, -14.0),
+            bypass: BoolParam::new("Bypass", false),
+            gain_match: BoolParam::new("Gain Match", false),
+            bypass_eq: BoolParam::new("EQ Bypass", false),
+            bypass_dyn: BoolParam::new("Dynamics Bypass", false),
+            bypass_img: BoolParam::new("Imager Bypass", false),
+            bypass_max: BoolParam::new("Maximizer Bypass", false),
+        }
+    }
+}
+
+pub struct NeuralMaster {
+    params: Arc<NeuralMasterParams>,
+    telemetry: Arc<Telemetry>,
+
+    analyzer: Analyzer,
+    chain: MasteringChain,
+    matcher: GainMatch,
+    last_ai: Settings,
+
+    bypass_mix: f32,
+    bypass_coeff: f32,
+    analysis_interval: usize,
+    samples_to_analysis: usize,
+    peak_in: f32,
+    peak_out: f32,
+    true_peak: f32,
+}
+
+impl Default for NeuralMaster {
+    fn default() -> Self {
+        Self {
+            params: Arc::new(NeuralMasterParams::default()),
+            telemetry: Arc::new(Telemetry::default()),
+            analyzer: Analyzer::new(48_000.0),
+            chain: MasteringChain::new(48_000.0),
+            matcher: GainMatch::new(48_000.0),
+            last_ai: Settings::default(),
+            bypass_mix: 1.0,
+            bypass_coeff: 0.01,
+            analysis_interval: 9_600,
+            samples_to_analysis: 9_600,
+            peak_in: 0.0,
+            peak_out: 0.0,
+            true_peak: 0.0,
+        }
+    }
+}
+
+impl NeuralMaster {
+    fn manual_settings(&self) -> ChainParams {
+        ChainParams {
+            input_db: self.params.input_db.value(),
+            low_db: self.params.low_db.value(),
+            mid_db: self.params.mid_db.value(),
+            high_db: self.params.high_db.value(),
+            output_db: self.params.output_db.value(),
+            ceiling_db: self.params.ceiling_db.value(),
+            glue: self.params.glue.value(),
+            width: self.params.width.value(),
+        }
+    }
+
+    /// Blend the manual controls and the network's recommendation. Called once per buffer so
+    /// manual/automation changes remain responsive even between inferences.
+    fn update_chain_target(&mut self) {
+        let manual = self.manual_settings();
+        let strength = if self.params.ai_assist.value() {
+            self.params.ai_strength.value()
+        } else {
+            0.0
+        };
+        let ai = self.last_ai;
+        let mut target = ChainParams {
+            input_db: lerp(manual.input_db, ai.input_db, strength),
+            low_db: lerp(manual.low_db, ai.low_db, strength),
+            mid_db: lerp(manual.mid_db, ai.mid_db, strength),
+            high_db: lerp(manual.high_db, ai.high_db, strength),
+            output_db: lerp(manual.output_db, ai.output_db, strength),
+            ceiling_db: manual.ceiling_db,
+            glue: lerp(manual.glue, ai.glue, strength),
+            width: lerp(manual.width, ai.width, strength),
+        };
+        let p = &self.params;
+        if p.bypass_eq.value() {
+            (target.low_db, target.mid_db, target.high_db) = (0.0, 0.0, 0.0);
+        }
+        if p.bypass_dyn.value() {
+            (target.input_db, target.glue) = (0.0, 0.0);
+        }
+        if p.bypass_img.value() {
+            target.width = 1.0;
+        }
+        if p.bypass_max.value() {
+            // A ceiling of 0 dBFS is the loosest the limiter allows.
+            (target.output_db, target.ceiling_db) = (0.0, 0.0);
+        }
+        self.chain.set_target(target);
+    }
+
+    /// Analyse the input and run one inference. Pure stack/scalar work, safe on the audio thread.
+    fn run_analysis(&mut self) {
+        let mut features = self.analyzer.snapshot();
+        features.target_lufs = self.params.target_lufs.value();
+
+        let t = &self.telemetry;
+        t.set(&t.loudness, features.loudness_db);
+        t.set(&t.crest, features.crest_db);
+        t.set(&t.correlation, features.correlation);
+        t.set(&t.low, features.low_ratio);
+        t.set(&t.mid, features.mid_ratio);
+        t.set(&t.high, features.high_ratio);
+        t.set(&t.ai_active, if self.params.ai_assist.value() { 1.0 } else { 0.0 });
+
+        let ai = Model::infer_settings(&features);
+        self.last_ai = ai;
+        t.set(&t.ai_input, ai.input_db);
+        t.set(&t.ai_low, ai.low_db);
+        t.set(&t.ai_mid, ai.mid_db);
+        t.set(&t.ai_high, ai.high_db);
+        t.set(&t.ai_glue, ai.glue);
+        t.set(&t.ai_width, ai.width);
+        t.set(&t.ai_output, ai.output_db);
+
+        let (dry_db, wet_db) = (self.matcher.dry_db(), self.matcher.wet_db());
+        let (trim_dry, trim_wet) = self.matcher.trims_db();
+        t.set(&t.st_in, dry_db);
+        t.set(&t.st_out, wet_db);
+        t.set(&t.trim_dry_db, trim_dry);
+        t.set(&t.trim_wet_db, trim_wet);
+        t.hist_push(dry_db, wet_db);
+    }
+}
+
+#[inline]
+fn lerp(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t.clamp(0.0, 1.0)
+}
+
+#[inline]
+fn finite_or_zero(x: f32) -> f32 {
+    if x.is_finite() {
+        x
+    } else {
+        0.0
+    }
+}
+
+impl Plugin for NeuralMaster {
+    const NAME: &'static str = "Neural Master";
+    const VENDOR: &'static str = "Sungha";
+    const URL: &'static str = "https://example.com/neural-master";
+    const EMAIL: &'static str = "contact@example.com";
+    const VERSION: &'static str = env!("CARGO_PKG_VERSION");
+
+    const AUDIO_IO_LAYOUTS: &'static [AudioIOLayout] = &[AudioIOLayout {
+        main_input_channels: NonZeroU32::new(2),
+        main_output_channels: NonZeroU32::new(2),
+        ..AudioIOLayout::const_default()
+    }];
+
+    const SAMPLE_ACCURATE_AUTOMATION: bool = false;
+
+    type SysExMessage = ();
+    type BackgroundTask = ();
+
+    fn params(&self) -> Arc<dyn Params> {
+        self.params.clone()
+    }
+
+    fn editor(&mut self, _async_executor: AsyncExecutor<Self>) -> Option<Box<dyn Editor>> {
+        editor::create(self.params.clone(), self.telemetry.clone())
+    }
+
+    fn initialize(
+        &mut self,
+        _audio_io_layout: &AudioIOLayout,
+        buffer_config: &BufferConfig,
+        context: &mut impl InitContext<Self>,
+    ) -> bool {
+        let sr = buffer_config.sample_rate;
+        self.telemetry.sample_rate.store(sr, Ordering::Relaxed);
+        self.analyzer.prepare(sr);
+        self.chain.prepare(sr);
+        self.matcher.prepare(sr);
+        // The lookahead limiter is engaged whenever the chain is not a wire. Report the constant
+        // delay so the DAW can compensate it.
+        context.set_latency_samples(LOOKAHEAD_SAMPLES as u32);
+        self.analysis_interval = ((sr * ANALYSIS_INTERVAL_MS / 1000.0) as usize).max(1);
+        self.samples_to_analysis = self.analysis_interval;
+        self.bypass_coeff = 1.0 - (-1.0 / (BYPASS_FADE_MS / 1000.0 * sr)).exp();
+        true
+    }
+
+    fn reset(&mut self) {
+        self.analyzer.reset();
+        self.chain.reset();
+        self.matcher.reset();
+        self.last_ai = Settings::default();
+        self.bypass_mix = 1.0;
+        self.samples_to_analysis = self.analysis_interval;
+        self.peak_in = 0.0;
+        self.peak_out = 0.0;
+        self.true_peak = 0.0;
+    }
+
+    fn process(
+        &mut self,
+        buffer: &mut Buffer,
+        _aux: &mut AuxiliaryBuffers,
+        context: &mut impl ProcessContext<Self>,
+    ) -> ProcessStatus {
+        let sr = context.transport().sample_rate;
+        self.update_chain_target();
+
+        let output = buffer.as_slice();
+        if output.len() < 2 {
+            return ProcessStatus::Normal;
+        }
+        let (head, tail) = output.split_at_mut(1);
+        let left = &mut head[0];
+        let right = &mut tail[0];
+        let n = left.len();
+
+        let bypass_target = if self.params.bypass.value() { 0.0 } else { 1.0 };
+        let match_on = self.params.gain_match.value();
+        let editor_open = self.params.editor_state.is_open();
+
+        for i in 0..n {
+            let l = finite_or_zero(left[i]);
+            let r = finite_or_zero(right[i]);
+
+            self.analyzer.process_sample(l, r);
+            self.peak_in = self.peak_in.max(l.abs().max(r.abs()));
+
+            if self.samples_to_analysis <= 1 {
+                self.run_analysis();
+                self.samples_to_analysis = self.analysis_interval;
+            } else {
+                self.samples_to_analysis -= 1;
+            }
+
+            let (wet_l, wet_r) = self.chain.process(l, r);
+            // Both paths are measured before any trim and before the bypass mix.
+            let (gain_dry, gain_wet) = self.matcher.process((l, r), (wet_l, wet_r), match_on);
+            self.true_peak = self.true_peak.max(self.chain.true_peak() * gain_wet);
+            self.bypass_mix += self.bypass_coeff * (bypass_target - self.bypass_mix);
+            let mix = self.bypass_mix;
+            left[i] = l * gain_dry * (1.0 - mix) + wet_l * gain_wet * mix;
+            right[i] = r * gain_dry * (1.0 - mix) + wet_r * gain_wet * mix;
+            self.peak_out = self.peak_out.max(left[i].abs().max(right[i].abs()));
+            if editor_open {
+                self.telemetry.scope_push((left[i] + right[i]) * 0.5);
+            }
+        }
+
+        if editor_open && n > 0 {
+            let decay = 0.25f32.powf(n as f32 / (0.150 * sr));
+            let t = &self.telemetry;
+            let prev_in = Telemetry::get(&t.peak_in);
+            let prev_out = Telemetry::get(&t.peak_out);
+            let prev_tp = Telemetry::get(&t.true_peak);
+            t.set(&t.peak_in, (prev_in * decay).max(self.peak_in));
+            t.set(&t.peak_out, (prev_out * decay).max(self.peak_out));
+            t.set(&t.true_peak, (prev_tp * decay).max(self.true_peak));
+            t.set(&t.limiter_gain, self.chain.limiter_gain());
+        }
+        self.peak_in = 0.0;
+        self.peak_out = 0.0;
+        self.true_peak = 0.0;
+
+        ProcessStatus::Normal
+    }
+}
+
+impl ClapPlugin for NeuralMaster {
+    const CLAP_ID: &'static str = "com.sungha.neural-master";
+    const CLAP_DESCRIPTION: Option<&'static str> =
+        Some("On-device neural mastering assistant with EQ, glue, width and ceiling");
+    const CLAP_MANUAL_URL: Option<&'static str> = Some(Self::URL);
+    const CLAP_SUPPORT_URL: Option<&'static str> = None;
+    const CLAP_FEATURES: &'static [ClapFeature] = &[
+        ClapFeature::AudioEffect,
+        ClapFeature::Mastering,
+        ClapFeature::Equalizer,
+        ClapFeature::Compressor,
+        ClapFeature::Limiter,
+        ClapFeature::Analyzer,
+        ClapFeature::Stereo,
+    ];
+}
+
+impl Vst3Plugin for NeuralMaster {
+    const VST3_CLASS_ID: [u8; 16] = *b"NeuralMaster0001";
+    const VST3_SUBCATEGORIES: &'static [Vst3SubCategory] = &[
+        Vst3SubCategory::Fx,
+        Vst3SubCategory::Mastering,
+        Vst3SubCategory::Eq,
+        Vst3SubCategory::Dynamics,
+        Vst3SubCategory::Stereo,
+    ];
+}
+
+nih_export_clap!(NeuralMaster);
+nih_export_vst3!(NeuralMaster);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_target_is_a_wire() {
+        let mut plugin = NeuralMaster::default();
+        plugin.update_chain_target();
+        assert!(plugin.chain.target().is_unity());
+    }
+
+    #[test]
+    fn ai_blend_is_a_weighted_crossfade() {
+        let mut plugin = NeuralMaster::default();
+        plugin.last_ai = Settings {
+            input_db: 6.0,
+            low_db: -2.0,
+            mid_db: 1.0,
+            high_db: 3.0,
+            glue: 0.7,
+            width: 1.2,
+            output_db: -1.0,
+        };
+        plugin.update_chain_target();
+        let t = plugin.chain.target();
+        // Default AI strength is 0.8, manual input is 0 dB.
+        assert!((t.input_db - 4.8).abs() < 1e-4, "{}", t.input_db);
+        assert!((t.low_db - -1.6).abs() < 1e-4, "{}", t.low_db);
+        assert!((t.glue - 0.56).abs() < 1e-4, "{}", t.glue);
+        // The delivery ceiling is never predicted by the model.
+        assert!((t.ceiling_db + 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn module_bypass_neutralises_only_its_own_controls() {
+        let ai = Settings { input_db: 6.0, low_db: -2.0, mid_db: 1.0, high_db: 3.0, glue: 0.7, width: 1.2, output_db: -1.0 };
+        let build = |eq, dyn_, img, max| {
+            let params = NeuralMasterParams {
+                bypass_eq: BoolParam::new("", eq),
+                bypass_dyn: BoolParam::new("", dyn_),
+                bypass_img: BoolParam::new("", img),
+                bypass_max: BoolParam::new("", max),
+                ..Default::default()
+            };
+            let mut plugin = NeuralMaster { params: Arc::new(params), last_ai: ai, ..Default::default() };
+            plugin.update_chain_target();
+            plugin.chain.target()
+        };
+        let t = build(true, false, false, false);
+        assert_eq!((t.low_db, t.mid_db, t.high_db), (0.0, 0.0, 0.0));
+        assert!(t.input_db > 4.0 && t.glue > 0.5 && t.width > 1.1 && t.output_db < 0.0, "{t:?}");
+        assert!(build(true, true, true, true).is_unity());
+        assert_eq!(build(false, false, false, true).ceiling_db, 0.0);
+    }
+
+    #[test]
+    fn loudness_history_returns_the_newest_points_oldest_first() {
+        let t = Telemetry::default();
+        for i in 0..200 {
+            t.hist_push(i as f32, -(i as f32));
+        }
+        let (dry, wet) = t.hist_read();
+        assert_eq!(dry[0], 50.0);
+        assert_eq!(dry[HIST_LEN - 1], 199.0);
+        assert_eq!(wet[0], -50.0);
+        assert!(dry.windows(2).all(|w| w[1] == w[0] + 1.0));
+    }
+
+    #[test]
+    fn non_finite_input_is_silenced() {
+        assert_eq!(finite_or_zero(f32::NAN), 0.0);
+        assert_eq!(finite_or_zero(f32::INFINITY), 0.0);
+        assert_eq!(finite_or_zero(-0.25), -0.25);
+    }
+}

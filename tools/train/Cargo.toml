@@ -1,0 +1,9 @@
+[package]
+name = "neural-master-train"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "Distills the reference mastering teacher into the on-device MLP weights"
+
+[dependencies]
+neural_master_dsp = { path = "../../dsp" }

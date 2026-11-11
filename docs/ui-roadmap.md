@@ -1,0 +1,106 @@
+# UI/UX roadmap (Ozone reference)
+
+As of 2026-11-11, `src/editor.rs` has the Ozone-style layout: a header with the signal flow,
+an EQ curve (applied vs AI), the assistant strip, four module cards and an I/O rail. Everything
+below builds on it. Phases are ordered by value per effort. Each phase ships on its own.
+
+## Phase 0: confirm the current layout (0.5 day)
+
+- Closed 2026-11-11 without a screen. `screencapture` only returned black frames, so the editor is
+  now rendered headlessly: `layout_fits_the_window` runs the real frame code in egui and asserts
+  the content fits the window. This found a real bug: the rail stacked left to right and ran
+  about 150 px past the right edge. It is fixed.
+- To look at the layout, a throwaway software rasteriser (tessellate the egui output, draw the
+  triangles, write a PNG) was used. It is not in the repo. The result is approximate; the fit test
+  is the hard check.
+
+## Phase 1: assistant UX (1–2 days, GUI only)
+
+Ozone's core loop is: listen → suggest → user adjusts. Here, inference runs continuously, so
+the suggestion keeps moving.
+
+- **Apply button**: write the current AI settings into the manual params through `ParamSetter`
+  (begin/set/end for each param), then set AI strength to 0. The user then fine-tunes a fixed
+  starting point. This is GUI-only and uses the existing `Telemetry::ai_*`.
+- **Per-band delta labels** on the EQ curve: the AI minus manual dB at 100 Hz, 1 kHz and 10 kHz.
+- Done when the output after Apply equals AI strength 100 % at the moment of the click. If strength
+  was below 100 %, the sound jumps to the full suggestion; a blended value is the alternative.
+- Not a Phase 1 requirement: one undo step per Apply. nih-plug has no grouped-undo API, so most
+  hosts record each parameter change separately (about 8 steps).
+
+## Phase 2: spectrum analyzer (built 2026-11-11, not yet seen on screen)
+
+This was the biggest visual gap against Ozone.
+
+- Audio thread: appends the post-chain mono sum to a ring of 4096 `AtomicF32` in `Telemetry`
+  (position published per sample). No FFT on the audio thread.
+- GUI thread, once per frame (nih_plug_egui repaints every frame, so there is no 30 fps throttle):
+  2048-point Hann FFT, 1/6-octave power averaging on a 128-point log grid, instant attack with a
+  30 dB/s fall. Drawn behind the EQ curve on a fixed -90..-10 dBFS scale. The FFT is a small
+  radix-2 in `src/spectrum.rs`, so there is no new dependency.
+- Not built: the pre-chain spectrum (a second ring).
+- Tested: ring order and wrap-around, a bin-centred unit sine reads 0 dBFS with the exact Hann
+  lobe shape, the peak lands within 1/6 octave of sines from 100 Hz to 15 kHz, and the fall rate.
+  Levels of pure tones are not asserted: averaging lowers them towards the treble by design.
+- Not verified: how it looks. The dummy backend feeds silence, so the standalone shows only the
+  floor; check with real input (the standalone on an audio device, or a DAW).
+- The audio-thread code is allocation-free by inspection only: `assert_process_allocs` is active
+  only with debug assertions, and the debug standalone panics in baseview.
+- CPU: the existing UI already uses about 17 % of one core (release, dummy backend, window
+  visible) because it repaints every frame. The spectrum moved that by about +0.3 points, within
+  noise. The old "under 5 %" target was never met by the baseline.
+
+## Phase 3: loudness and gain-matched A/B (2–3 days, DSP + GUI)
+
+Built 2026-11-11, seen only in the headless render.
+
+- Short-term meter: `LoudnessMeter` in `dsp/src/analysis.rs` (same K-weighting and channel
+  averaging as the `Analyzer`, ungated, about 3 s). `Analyzer::snapshot().loudness_db` was not
+  used: it is integrated and gated over up to 51 s, so it lags and saturates at -40..0.
+- `GainMatch` (`dsp/src/gain_match.rs`) measures the dry input and the processed signal before
+  any trim or bypass mix and attenuates whichever is louder. It never boosts, so the ceiling
+  holds; the price is that bypass is not a pure wire while it is on. The last trim is held through
+  silence. Gains snap back to exactly 1.0 when it is turned off.
+- New param `gain_match` (id is now final). The editor window grew to 900x700 and the persisted
+  editor state key became `editor-state-v2`, so sessions saved with v1 reopen at the default size.
+- The 30 s history is a ring in `Telemetry` written by the audio thread (150 points, one per
+  analysis interval), so it keeps filling while the editor is closed. It sits under the module
+  cards instead of in the rail, where it would be 128 px wide.
+- Tested: on seeded pink noise the matched dry and processed signals end within 0.5 LU in both
+  directions (processing +6 dB and -8 dB), the matched peak stays under the ceiling, the gains
+  return to exactly 1.0, the trim is held through 40 s of silence, and the new meter agrees with
+  the analyzer within 0.3 dB on steady tones.
+- Not verified: how it sounds and how the readouts look with real audio.
+
+## Phase 4: interaction polish (built 2026-11-11)
+
+- EQ nodes: three draggable handles on the curve (60 Hz, 900 Hz, 8 kHz) set the manual low/mid/high
+  gain; double-click resets. One host gesture per drag. Tested by simulating pointer input.
+- Per-module bypass: four new params (`bypass_eq`, `bypass_dyn`, `bypass_img`, `bypass_max`, IDs now
+  final) neutralise a module's controls, including the AI's suggestion for them. Done in the
+  plugin, not the DSP: the chain's smoothing makes the switch click-free and an all-bypassed
+  plugin is a wire.
+- Hover tooltips on the four module titles.
+- Skipped: rotary knobs. `ParamSlider` already resets on double-click and fine-tunes with shift,
+  so a knob would only change the look.
+
+## Phase 5: state, presets and release (2–3 days)
+
+- Add a param versioning check: the new params from Phases 3–4 must load old sessions with defaults.
+- Presets: a factory set (Streaming -14, Club -9, Gentle) stored as JSON under
+  `~/Library/Application Support/Neural Master/`.
+- `cargo xtask bundle neural_master --release`, then rerun clap-validator and compare with the
+  baseline in the README (30 passed, 4 failed, 10 skipped).
+- Test inside a real DAW (Reaper or Logic) with automation, resizing and reopening the editor.
+
+## Out of scope for now
+
+- AU (needs clap-wrapper or a JUCE shell, see README).
+- Real trained weights. That is the model-quality track (`docs/real-data.md`), separate from the UI.
+- Multiband dynamics, a stereo imager per band, Ozone's module reordering. Each needs new DSP stages.
+
+## Risks
+
+- The debug standalone panics in baseview (`macos/view.rs:248`). Release builds work. Test
+  the GUI in release builds or in a DAW until the nih-plug rev is updated.
+- Every new param changes the plugin state. Add params once, in Phase 3/4, then freeze the IDs.

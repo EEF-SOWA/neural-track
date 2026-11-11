@@ -1,0 +1,182 @@
+# Neural Master
+
+An AI-assisted mastering effect built with [nih-plug](https://github.com/robbert-vdh/nih-plug).
+Ships as **VST3**, **CLAP** and a **standalone app** for macOS, with an egui editor.
+
+The "AI" is a small MLP compiled into the plugin binary. Every 200 ms the plugin measures the
+input signal, runs inference **on the audio thread** and blends the seven predicted settings into
+the mastering chain. There is no model runtime, no cloud call, no allocation and no network
+dependency.
+
+> **Provenance:** the shipped weights are distilled from a deterministic, hand-written reference
+> mastering policy over synthetic mix measurements — **not** trained on human-mastered audio or
+> paired mix/master files. The policy's loudness-gain and output-trim constants are calibrated
+> against the marginal statistics of the **MixCheck Studio dataset** (RoEx/QMUL, AES 157th,
+> 150,271 masters / 67,838 mixes; see `data/README.md` and `docs/datasets.md`). Treat this as a
+> working RT-safe architecture with a marginal-calibrated decision model, not as a replacement
+> for a professionally trained mastering engine. See [`docs/model-report.md`](docs/model-report.md).
+
+## Signal flow
+
+```
+input (stereo) ─┬─> Analyzer ─> 11 features ─> MLP (11-24-24-7) ─> 7 settings ─┐
+                │                                                              │
+                └─> input gain ─> 3-band EQ ─> glue comp ─> width ─> out gain ─> true-peak limiter
+                                      ▲                                          │
+                                      └── AI strength × (AI settings vs manual) ──┘
+```
+
+Analysis reads the **pre-master** signal, so the inference loop has no feedback. Manual
+parameters and host automation stay authoritative: `AI Strength` is a crossfade between the
+manual controls and the network's recommendation. The delivery ceiling is a user parameter and is
+never predicted by the model.
+
+The output stage is a **true-peak lookahead limiter**: peaks are detected on a 4× windowed-sinc
+interpolated signal, and the audio is delayed 96 samples (2 ms at 48 kHz) while a gain envelope
+computed from the leading signal pulls it under the ceiling. The plugin reports the constant
+latency to the host via `set_latency_samples`.
+
+## AI model
+
+| Item | Value |
+|---|---|
+| Architecture | 11 → 24 → 24 → 7, tanh hidden layers, linear output |
+| Parameters | 1,063 f32 (~4.2 KiB) |
+| Cost | 1,008 multiply-adds, 5 inferences/second |
+| Inputs | loudness, crest, low/mid/high energy ratios, dynamics, correlation, peak, transient density, centroid, target LUFS |
+| Outputs | input gain, low/mid/high EQ, glue amount, stereo width, output trim |
+| Runtime | stack-only Rust, no BLAS / ONNX / allocation / network |
+
+Features and settings are mapped to `[-1, 1]` using the ranges in
+[`dsp/src/features.rs`](dsp/src/features.rs). The reference teacher and the feature distribution
+live in the same crate, so training and inference cannot drift apart.
+
+### Retrain / replace weights
+
+```bash
+cargo run --release -p neural-master-train -- render [--target -14] [mix.wav ...]   # offline render + loudness/peak metrics, no files written unless --out
+cargo run --release -p neural-master-train   # rewrites dsp/src/weights.rs + docs/model-report.md
+cargo test -p neural_master_dsp              # parity test: model vs teacher
+```
+
+Swap in weights trained on real mastered material by keeping the same six constant names
+(`W1/B1/W2/B2/W3/B3`) and dimensions. No plugin code changes are required.
+
+## Parameters
+
+| ID | Control | Range | Default |
+|---|---|---|---|
+| `input` | Input gain | -24..+24 dB | 0 |
+| `low` / `mid` / `high` | Parallel EQ bands | -12..+12 dB | 0 |
+| `glue` | Compressor amount | 0..100% | 0 |
+| `width` | Mid/side width | 0..2x | 1 |
+| `output` | Output trim | -24..+24 dB | 0 |
+| `ceiling` | True-peak limiter ceiling | -12..0 dBFS | -1 |
+| `ai_assist` | Enable AI blending | on/off | on |
+| `ai_strength` | Manual ↔ AI crossfade | 0..100% | 80 |
+| `target_lufs` | Loudness target | -24..-8 | -14 |
+| `bypass` | 10 ms crossfaded bypass | on/off | off |
+| `gain_match` | A/B loudness match (see below) | on/off | off |
+| `bypass_eq` / `bypass_dyn` / `bypass_img` / `bypass_max` | Per-module bypass: that module's controls and the AI suggestion for them become neutral (maximizer: output 0 dB, ceiling 0 dBFS) | on/off | off |
+
+At every default setting the chain is a bit-exact wire (gain match is off by default). Enabling AI (the default) or moving any
+control engages the processing. Bypass uses a 10 ms crossfade.
+
+### Gain match
+
+With `gain_match` on, the dry input and the processed signal are measured with the same short-term
+K-weighted meter (an ungated average over about 3 s, the same filters as the loudness feature),
+and whichever is louder is attenuated to the other's level, so switching bypass compares tone and
+not level. It only attenuates, because a boost after the limiter would break the ceiling. That
+means **bypass is not a pure wire while gain match is on**: if the processed signal is quieter, the
+bypassed signal is turned down. The last trim is held through silence so the level does not pump
+between tracks. The editor shows the short-term levels, the active trim and a 30 s history.
+
+## Build and test
+
+Requires macOS and a stable Rust toolchain (tested with rustc 1.99.1).
+
+```bash
+cargo test --workspace
+cargo clippy --workspace --all-targets
+cargo xtask bundle neural_master --release
+```
+
+Bundles are written to `target/bundled/`:
+
+- `Neural Master.vst3`
+- `Neural Master.clap`
+- `Neural Master.app`
+
+Install manually:
+
+```bash
+rm -rf ~/Library/Audio/Plug-Ins/VST3/"Neural Master.vst3"
+cp -R target/bundled/"Neural Master.vst3" ~/Library/Audio/Plug-Ins/VST3/
+cp -R target/bundled/"Neural Master.clap" ~/Library/Audio/Plug-Ins/CLAP/
+```
+
+The `rm -rf` before copying matters: `cp -R src dest` nests bundles if `dest` already exists and
+hosts then silently fail to scan. Bundles are ad-hoc signed and not notarised; Gatekeeper may
+block them. A Developer ID signature and notarisation are required for distribution.
+
+## Verification (2026-11-11)
+
+| Check | Result |
+|---|---|
+| `cargo test --workspace` | 41 passed, 0 failed (28 DSP + 12 plugin + 1 trainer) |
+| `cargo clippy --workspace --all-targets` | clean, except an upstream `block v0.1.6` future-incompat notice |
+| `clap-validator validate "Neural Master.clap"` | 44 tests: **30 passed, 4 failed, 10 skipped** |
+| Same validator on upstream `Crisp.clap` (same nih-plug rev) | 44 tests: **29 passed, 5 failed, 10 skipped** |
+| Standalone `--backend dummy`, 5 s | no panic, no `assert_process_allocs` abort |
+
+The 4 failures are `state-invalid-random` (SIGABRT inside state deserialisation on random bytes)
+and the three `state-reproducibility-*` tests. **All four reproduce identically on nih-plug's own
+`Crisp` plugin built from the same pinned rev**, so they are framework-level state handling issues,
+not this plugin's DSP. All audio-process, denormal, varying-sample-rate, parameter-fuzz and
+transport tests pass. `Crisp` additionally fails `process-varying-sample-rates`, which this plugin
+passes.
+
+The loudness feature uses **BS.1770-style K-weighting** (two-stage RBJ biquads, 400 ms blocks /
+100 ms sub-blocks, absolute -70 LUFS and relative -10 LU gating). It is still a streaming
+*feature estimate*, not an integrated EBU R128 / BS.1770 programme meter — momentary-loudness
+gating only, no overall programme windowing.
+
+## Layout
+
+```
+src/lib.rs               plugin wrapper, params, AI blending, exports
+src/editor.rs            egui editor + telemetry readout
+src/spectrum.rs          GUI-side output spectrum (radix-2 FFT, 1/6-octave display)
+src/main.rs              standalone entry point
+dsp/src/analysis.rs      streaming feature extraction (allocation-free)
+dsp/src/features.rs      feature/settings ranges + reference teacher
+dsp/src/model.rs         MLP inference + parity tests
+dsp/src/weights.rs       generated weights (do not edit)
+dsp/src/chain.rs         EQ, glue, width, true-peak lookahead limiter + DSP tests
+dsp/src/gain_match.rs   A/B loudness match (short-term meters on dry and processed signal)
+tools/train/             offline Adam trainer, generates weights + report
+docs/model-report.md     generated holdout accuracy report
+xtask/                   nih-plug bundler
+```
+
+## Known limitations
+
+- Stereo in/out only.
+- No AU/AUv2: neither nih-plug nor nice-plug provides a native AU wrapper. An AU version needs
+  `clap-wrapper` or a JUCE shell around the Rust DSP.
+- The limiter detects inter-sample peaks with 4× oversampling, but that is a 4× approximation of a
+  true infinite-resolution peak scan; overshoot above the ceiling is bounded, not zero, and no
+  dBTP certification is implied.
+- Plugin latency is a constant 96 samples (2 ms at 48 kHz) and is reported to the host; changing
+  sample rate re-initialises the plugin, so the host re-reports the value.
+- State restore has the four framework-level validator failures described above; verify preset
+  recall in your DAW before relying on it.
+- Model quality is bounded by the synthetic teacher. Real training data is the main upgrade path —
+  see [`docs/real-data.md`](docs/real-data.md) for the `--data` CSV schema and the WAV feature
+  extraction command.
+
+## License
+
+GPL-3.0-or-later. nih-plug's VST3 bindings (`vst3-sys`) are GPLv3, so distributed VST3 builds
+must comply with GPLv3. The full text is in [`LICENSE`](LICENSE).
