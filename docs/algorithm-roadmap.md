@@ -132,8 +132,8 @@ was late. The clamp was clipping.
   clamp stays as a counted backstop (`MasteringChain::clamp_count`, the `clamps` column in
   `render`).
 - **Bug fixed: the true-peak interpolator never looked halfway between samples.** Its three
-  phases sat at 0, ¼ and ¾ instead of ¼, ½ and ¾, so a peak exactly between two samples could
-  pass up to about 0.7 dB over the ceiling. The test now covers both cases.
+  phases sat at 0, ¼ and ¾ instead of ¼, ½ and ¾. For a peak halfway between samples at fs/4
+  that is about 0.7 dB over the ceiling (worked out, not measured on the old code). The test now covers both cases.
 - **Bug fixed: the wire and bypass were 2 ms early.** The processed path was delayed by the
   lookahead and the reported latency, the unity wire and the dry/bypass path were not, so
   switching bypass jumped 2 ms and the 10 ms crossfade summed two offset copies. Every path is now

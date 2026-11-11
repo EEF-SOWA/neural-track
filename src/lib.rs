@@ -621,11 +621,35 @@ nih_export_vst3!(NeuralMaster);
 mod tests {
     use super::*;
 
+    fn sine(i: usize, amp: f32) -> f32 {
+        amp * (std::f32::consts::TAU * 1000.0 * i as f32 / 48_000.0).sin()
+    }
+
+    /// AI is on by default, so the limiter holds the ceiling before the first suggestion.
     #[test]
-    fn default_target_is_a_wire() {
+    fn default_settings_limit_from_the_first_sample() {
         let mut plugin = NeuralMaster::default();
         plugin.update_chain_target();
         assert!(plugin.chain.target().is_unity());
+        let ceiling = 10f32.powf(-1.0 / 20.0);
+        for i in 0..4096 {
+            let (l, _) = plugin.chain.process(sine(i, 1.0), sine(i, 1.0));
+            assert!(l.abs() <= ceiling, "sample {i}: {l}");
+        }
+        assert_eq!(plugin.chain.clamp_count(), 0);
+    }
+
+    /// With AI off and every control at its default the chain is the input, delayed.
+    #[test]
+    fn ai_off_defaults_are_a_delayed_wire() {
+        let params = NeuralMasterParams { ai_assist: BoolParam::new("", false), ..Default::default() };
+        let mut plugin = NeuralMaster { params: Arc::new(params), ..Default::default() };
+        plugin.update_chain_target();
+        for i in 0..2048 {
+            let (l, _) = plugin.chain.process(sine(i, 1.0), 0.0);
+            let want = if i < LOOKAHEAD_SAMPLES { 0.0 } else { sine(i - LOOKAHEAD_SAMPLES, 1.0) };
+            assert_eq!(l, want, "sample {i}");
+        }
     }
 
     #[test]
