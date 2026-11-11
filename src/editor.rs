@@ -1,3 +1,4 @@
+use crate::meters::{self, Meters};
 use crate::spectrum::{self, Spectrum};
 use crate::vectorscope::{self, Vectorscope};
 use crate::{lerp, NeuralMasterParams, Telemetry, HIST_LEN};
@@ -40,13 +41,19 @@ pub(crate) fn create(
 ) -> Option<Box<dyn Editor>> {
     create_egui_editor(
         params.editor_state.clone(),
-        (Spectrum::new(), Vectorscope::new()),
+        (Spectrum::new(), Vectorscope::new(), Meters::new()),
         |ctx, _| style(ctx),
-        move |ctx, setter, (spectrum, scope)| {
+        move |ctx, setter, (spectrum, scope, meters)| {
             let dt = ctx.input(|i| i.stable_dt);
             spectrum.update(&telemetry, dt);
             scope.update(&telemetry, dt);
-            frame(ctx, &params, &telemetry, setter, spectrum, scope);
+            meters.step(
+                amp_db(load(&telemetry.peak_in)),
+                amp_db(load(&telemetry.peak_out)),
+                20.0 * load(&telemetry.limiter_gain).max(1e-6).log10(),
+                dt,
+            );
+            frame(ctx, &params, &telemetry, setter, spectrum, scope, meters);
         },
     )
 }
@@ -69,11 +76,12 @@ fn frame(
     setter: &ParamSetter<'_>,
     spec: &Spectrum,
     scope: &Vectorscope,
+    meters: &Meters,
 ) -> Rect {
     egui::CentralPanel::default()
         .frame(egui::Frame::default().fill(BG).inner_margin(12.0))
         .show(ctx, |ui| {
-            draw(ui, p, t, setter, spec, scope);
+            draw(ui, p, t, setter, spec, scope, meters);
             // The panel stretches min_rect over the whole window, so the cursor is the real bottom.
             Rect::from_min_max(
                 ui.min_rect().min,
@@ -132,13 +140,22 @@ fn module<R>(
     panel_with(ui, head, add)
 }
 
-/// Filled area between `points` and a horizontal baseline. A polygon would have to be convex,
+/// Filled area between `points` and a horizontal baseline, shaded from `base` at the baseline to
+/// `color` at `full` px above it. The shade depends on height only, so neighbouring triangles
+/// agree and steep slopes do not stripe. A polygon would have to be convex,
 /// so this is a triangle strip.
-fn fill_between(points: &[egui::Pos2], base_y: f32, color: Color32) -> egui::Shape {
+fn fill_between(
+    points: &[egui::Pos2],
+    base_y: f32,
+    color: Color32,
+    base: Color32,
+    full: f32,
+) -> egui::Shape {
     let mut mesh = egui::Mesh::default();
     for pt in points {
-        mesh.colored_vertex(pos2(pt.x, base_y), color);
-        mesh.colored_vertex(*pt, color);
+        let shade = ((base_y - pt.y).abs() / full).clamp(0.0, 1.0);
+        mesh.colored_vertex(pos2(pt.x, base_y), base);
+        mesh.colored_vertex(*pt, base.lerp_to_gamma(color, shade));
     }
     for i in 0..points.len() as u32 - 1 {
         let a = 2 * i;
@@ -234,8 +251,19 @@ fn eq_display(
             .collect()
     };
     let spec_pts = trace(&spec.db);
-    painter.add(fill_between(&spec_pts, rect.bottom(), SPEC.gamma_multiply(0.18)));
-    painter.add(egui::Shape::line(spec_pts, Stroke::new(1.0_f32, SPEC)));
+    painter.add(fill_between(
+        &spec_pts,
+        rect.bottom(),
+        SPEC.gamma_multiply(0.6),
+        SPEC.gamma_multiply(0.03),
+        rect.height(),
+    ));
+    // A wide faint stroke under the trace reads as glow.
+    painter.add(egui::Shape::line(
+        spec_pts.clone(),
+        Stroke::new(4.0_f32, SPEC.gamma_multiply(0.18)),
+    ));
+    painter.add(egui::Shape::line(spec_pts, Stroke::new(1.5_f32, SPEC)));
     painter.add(egui::Shape::line(
         trace(&spec.peak),
         Stroke::new(1.0_f32, TEXT.gamma_multiply(0.45)),
@@ -270,11 +298,18 @@ fn eq_display(
         );
     }
 
-    for f in [50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0, 10_000.0] {
-        painter.line_segment(
-            [pos2(x(f), rect.top()), pos2(x(f), rect.bottom())],
-            Stroke::new(1.0_f32, EDGE),
-        );
+    // Log grid: every 1-2-3..9 step, decades stronger.
+    for decade in [10.0, 100.0, 1000.0, 10_000.0_f32] {
+        for m in 1..10 {
+            let f = decade * m as f32;
+            if f > 20.0 && f < 20_000.0 {
+                let color = if m == 1 { EDGE } else { EDGE.gamma_multiply(0.45) };
+                painter.line_segment(
+                    [pos2(x(f), rect.top()), pos2(x(f), rect.bottom())],
+                    Stroke::new(1.0_f32, color),
+                );
+            }
+        }
     }
     for (f, label) in [(50.0, "50"), (100.0, "100"), (200.0, "200"), (500.0, "500"), (1000.0, "1k"), (2000.0, "2k"), (5000.0, "5k"), (10_000.0, "10k")] {
         painter.text(
@@ -322,11 +357,8 @@ fn eq_display(
     };
 
     let applied_pts = curve(applied);
-    painter.add(fill_between(
-        &applied_pts,
-        y(0.0),
-        ACCENT.gamma_multiply(0.18),
-    ));
+    let eq_fill = ACCENT.gamma_multiply(0.18);
+    painter.add(fill_between(&applied_pts, y(0.0), eq_fill, eq_fill, 1.0));
     if strength > 0.0 {
         painter.extend(egui::Shape::dashed_line(
             &curve(ai),
@@ -415,48 +447,90 @@ fn apply_ai(p: &NeuralMasterParams, t: &Telemetry, setter: &ParamSetter<'_>) {
     set(&p.ai_strength, 0.0);
 }
 
-fn vmeter(ui: &mut Ui, label: &str, frac: f32, value: String, color: Color32, from_top: bool) {
+/// Meter colour at a level: green, blending to yellow from -12 dBFS and to red from -3 dBFS.
+fn level_color(db: f32) -> Color32 {
+    if db < -3.0 {
+        GREEN.lerp_to_gamma(YELLOW, ((db + 12.0) / 9.0).clamp(0.0, 1.0))
+    } else {
+        YELLOW.lerp_to_gamma(RED, ((db + 3.0) / 3.0).clamp(0.0, 1.0))
+    }
+}
+
+/// Label, a 16 px bar drawn by `paint` (with room for a scale on its right) and a readout.
+fn meter_column(
+    ui: &mut Ui,
+    label: &str,
+    value: String,
+    value_color: Color32,
+    paint: impl FnOnce(&egui::Painter, Rect),
+) {
     ui.vertical(|ui| {
         ui.set_width(36.0);
         ui.label(small(label, DIM));
         let (rect, _) = ui.allocate_exact_size(vec2(36.0, METER_H), Sense::hover());
-        let bar = Rect::from_min_size(rect.min, vec2(14.0, METER_H));
+        let bar = Rect::from_min_size(rect.min, vec2(16.0, METER_H));
         let painter = ui.painter_at(rect);
-        painter.rect_filled(bar, 1.0_f32, BG);
-        let h = bar.height() * frac.clamp(0.0, 1.0);
-        if from_top {
-            let fill = Rect::from_min_max(bar.min, pos2(bar.right(), bar.top() + h));
-            painter.rect_filled(fill, 0.0_f32, color);
-        } else {
-            // Level meter: green, yellow above -6 dBFS, red above -1 dBFS (60 dB scale).
-            for (lo, hi, c) in [(0.0, 54.0 / 60.0, GREEN), (54.0 / 60.0, 59.0 / 60.0, YELLOW), (59.0 / 60.0, 1.0, RED)] {
-                let top = frac.clamp(lo, hi);
-                if top > lo {
-                    let y0 = bar.bottom() - bar.height() * lo;
-                    let y1 = bar.bottom() - bar.height() * top;
-                    painter.rect_filled(Rect::from_x_y_ranges(bar.x_range(), y1..=y0), 0.0_f32, c);
-                }
-            }
+        painter.rect_filled(bar.expand(1.0), 1.0_f32, BG);
+        paint(&painter, bar);
+        ui.label(RichText::new(value).monospace().size(10.0).color(value_color));
+    });
+}
+
+fn scale_mark(painter: &egui::Painter, bar: Rect, y: f32, text: String) {
+    painter.text(
+        pos2(bar.right() + 4.0, y),
+        Align2::LEFT_CENTER,
+        text,
+        FontId::monospace(8.0),
+        DIM,
+    );
+}
+
+/// Peak level on a 60 dB scale: 1.5 dB segments (the top one lights partially, so the bar moves
+/// smoothly), unlit segments stay faintly visible, and a peak-hold marker whose value is the readout.
+fn level_meter(ui: &mut Ui, label: &str, db: f32, hold: f32) {
+    const SEG_DB: f32 = 1.5;
+    let value = if hold > meters::FLOOR_DB {
+        format!("{hold:.1}")
+    } else {
+        "--".to_string()
+    };
+    let value_color = if hold > -0.5 { RED } else { TEXT };
+    meter_column(ui, label, value, value_color, |painter, bar| {
+        let y = |db: f32| bar.bottom() - bar.height() * ((db + 60.0) / 60.0).clamp(0.0, 1.0);
+        for k in 0..40 {
+            let lo = -60.0 + SEG_DB * k as f32;
+            let lit = ((db - lo) / SEG_DB).clamp(0.0, 1.0);
+            let seg = Rect::from_x_y_ranges(bar.x_range(), y(lo + SEG_DB) + 1.0..=y(lo));
+            let color = level_color(lo + SEG_DB).gamma_multiply(0.13 + 0.87 * lit);
+            painter.rect_filled(seg, 0.0_f32, color);
         }
-        // LED segments, one per 3 dB.
-        for k in 1..20 {
-            let y = bar.bottom() - bar.height() * k as f32 / 20.0;
-            painter.line_segment([pos2(bar.left(), y), pos2(bar.right(), y)], Stroke::new(1.0_f32, BG));
+        if hold > meters::FLOOR_DB {
+            painter.line_segment(
+                [pos2(bar.left(), y(hold)), pos2(bar.right(), y(hold))],
+                Stroke::new(2.0_f32, level_color(hold)),
+            );
         }
-        // Scale on the right of the bar, every 12 dB.
-        if !from_top {
-            for k in 1..5 {
-                let y = bar.top() + bar.height() * k as f32 / 5.0;
-                painter.text(
-                    pos2(bar.right() + 3.0, y),
-                    Align2::LEFT_CENTER,
-                    format!("{}", -12 * k),
-                    FontId::monospace(8.0),
-                    DIM,
-                );
-            }
+        for mark in [-6.0, -12.0, -24.0, -36.0, -48.0_f32] {
+            scale_mark(painter, bar, y(mark), format!("{:.0}", -mark));
         }
-        ui.label(RichText::new(value).monospace().size(10.0).color(TEXT));
+    });
+}
+
+/// Limiter gain reduction, 0..12 dB from the top, in 0.5 dB segments.
+fn gr_meter(ui: &mut Ui, gr_db: f32) {
+    const SEG_DB: f32 = 0.5;
+    meter_column(ui, "GR", format!("{gr_db:.1}"), TEXT, |painter, bar| {
+        let y = |d: f32| bar.top() + bar.height() * (d / 12.0).clamp(0.0, 1.0);
+        for k in 0..24 {
+            let lo = SEG_DB * k as f32;
+            let lit = ((-gr_db - lo) / SEG_DB).clamp(0.0, 1.0);
+            let seg = Rect::from_x_y_ranges(bar.x_range(), y(lo)..=y(lo + SEG_DB) - 1.0);
+            painter.rect_filled(seg, 0.0_f32, AMBER.gamma_multiply(0.13 + 0.87 * lit));
+        }
+        for mark in [3.0, 6.0, 9.0_f32] {
+            scale_mark(painter, bar, y(mark), format!("{mark:.0}"));
+        }
     });
 }
 
@@ -530,20 +604,16 @@ fn history_graph(ui: &mut Ui, p: &NeuralMasterParams, t: &Telemetry) {
     }
 }
 
-fn rail(ui: &mut Ui, p: &NeuralMasterParams, t: &Telemetry) {
-    let in_db = amp_db(load(&t.peak_in));
-    let out_db = amp_db(load(&t.peak_out));
+fn rail(ui: &mut Ui, p: &NeuralMasterParams, t: &Telemetry, m: &Meters) {
     let tp_db = amp_db(load(&t.true_peak));
-    let gr_db = 20.0 * load(&t.limiter_gain).max(1e-6).log10();
     let over = tp_db > p.ceiling_db.value() + 0.1;
-    let peak_frac = |db: f32| (db + 60.0) / 60.0;
 
     panel(ui, "I/O", |ui| {
         ui.set_width(RAIL_W - 22.0);
         ui.horizontal_top(|ui| {
-            vmeter(ui, "IN", peak_frac(in_db), format!("{in_db:.1}"), GREEN, false);
-            vmeter(ui, "OUT", peak_frac(out_db), format!("{out_db:.1}"), GREEN, false);
-            vmeter(ui, "GR", -gr_db / 12.0, format!("{gr_db:.1}"), AMBER, true);
+            level_meter(ui, "IN", m.level[0], m.hold[0]);
+            level_meter(ui, "OUT", m.level[1], m.hold[1]);
+            gr_meter(ui, m.gr);
         });
         ui.add_space(6.0);
         metric(
@@ -678,6 +748,7 @@ fn draw(
     setter: &ParamSetter<'_>,
     spec: &Spectrum,
     scope: &Vectorscope,
+    meters: &Meters,
 ) {
     ui.horizontal(|ui| {
         ui.label(RichText::new("NEURAL MASTER").size(18.0).strong());
@@ -813,7 +884,7 @@ fn draw(
                 history_graph(ui, p, t)
             });
         });
-        ui.vertical(|ui| rail(ui, p, t));
+        ui.vertical(|ui| rail(ui, p, t, meters));
     });
 
     ui.add_space(4.0);
@@ -933,7 +1004,7 @@ mod tests {
                 )),
                 ..Default::default()
             };
-            let _ = ctx.run(input, |ctx| content = frame(ctx, p, t, &setter, spec, scope));
+            let _ = ctx.run(input, |ctx| content = frame(ctx, p, t, &setter, spec, scope, &Meters::new()));
         }
         content
     }
@@ -980,7 +1051,7 @@ mod tests {
                 ..Default::default()
             };
             let _ = ctx.run(input, |ctx| {
-                frame(ctx, &p, &t, &setter, &spec, &scope);
+                frame(ctx, &p, &t, &setter, &spec, &scope, &Meters::new());
             });
         };
         step(vec![]);

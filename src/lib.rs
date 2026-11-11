@@ -16,14 +16,15 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 mod editor;
+mod meters;
 mod spectrum;
 mod vectorscope;
 
 const ANALYSIS_INTERVAL_MS: f32 = 200.0;
 const BYPASS_FADE_MS: f32 = 10.0;
 /// Stereo samples kept for the GUI spectrum and vectorscope (power of two). The GUI reads the
-/// newest 2048 of them.
-const SCOPE_LEN: usize = 4096;
+/// newest 4096 of them.
+const SCOPE_LEN: usize = 8192;
 /// Loudness history points, one per analysis interval: 150 x 200 ms = 30 s.
 const HIST_LEN: usize = 150;
 /// Hold mode learns from this many non-silent analysis intervals: 50 x 200 ms = 10 s.
@@ -152,7 +153,7 @@ impl Telemetry {
     }
 
     /// Audio thread only. The position is published per sample, so a host block of any size
-    /// cannot overwrite the window the GUI is reading (it reads 2048 of the 4096 kept).
+    /// cannot overwrite the window the GUI is reading (it reads 4096 of the 8192 kept).
     fn scope_push(&self, l: f32, r: f32) {
         let pos = self.scope_pos.load(Ordering::Relaxed);
         self.scope_l[pos & (SCOPE_LEN - 1)].store(l, Ordering::Relaxed);

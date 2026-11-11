@@ -101,6 +101,18 @@ Built 2026-11-11, seen only in the headless render.
   mono (+1), inverted (-1) and silence (held), the display-gain behaviour, and that the layout
   fits 900x700. Seen only in the headless render, not with real audio.
 
+## Higher-quality spectrum and meters (built 2026-11-12)
+
+- Spectrum: 4096-point FFT (12 Hz bins, was 23 Hz) on a 256-point grid (was 128); the ring
+  holds 8192 stereo samples. Fill shaded by height, a faint wide stroke under the trace, and a
+  log grid at every 1-2-3..9 step. This replaces the 2048-point figures in Phase 2.
+- Meters: `src/meters.rs` smooths the block peaks per GUI frame (instant rise, 24 dB/s fall),
+  with a peak-hold marker (1.5 s, then 12 dB/s) whose value is the readout. Bars are 1.5 dB
+  segments coloured green → yellow from -12 dBFS → red from -3 dBFS (this replaces the hard
+  -6 / -1 steps above); the top lit segment lights partially, unlit ones stay faintly visible.
+  GR uses 0.5 dB segments and recovers at 12 dB/s on screen.
+- Tested: the meter ballistics and the layout fit. Seen only in the headless render.
+
 ## Phase 5: state, presets and release (2–3 days)
 
 - Add a param versioning check: the new params from Phases 3–4 must load old sessions with defaults.

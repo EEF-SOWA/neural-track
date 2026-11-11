@@ -7,11 +7,11 @@ use crate::Telemetry;
 use std::f32::consts::TAU;
 use std::sync::atomic::Ordering;
 
-// shortcut: 2048 points give 23 Hz bins at 48 kHz, so bass detail is coarse; upgrade to a longer
-// window (and a bigger ring) if low-frequency resolution matters.
-pub(crate) const FFT_N: usize = 2048;
+// shortcut: 4096 points give 12 Hz bins at 48 kHz (85 ms window); a longer window resolves bass
+// better but reacts slower and needs a bigger ring.
+pub(crate) const FFT_N: usize = 4096;
 /// Display points, log-spaced from 20 Hz to 20 kHz (see `freq`).
-pub(crate) const POINTS: usize = 128;
+pub(crate) const POINTS: usize = 256;
 const FALL_DB_PER_S: f32 = 30.0;
 const PEAK_FALL_DB_PER_S: f32 = 6.0;
 const FLOOR_DB: f32 = -120.0;
@@ -152,12 +152,12 @@ mod tests {
         let t = Telemetry::default();
         let (mut l, mut r) = ([0.0; 8], [0.0; 8]);
         t.scope_read_stereo(&mut l, &mut r); // fewer samples than requested: must not underflow
-        for i in 0..5000 {
+        for i in 0..10_000 {
             t.scope_push(i as f32, -(i as f32)); // more than one ring, so the read wraps
         }
         t.scope_read_stereo(&mut l, &mut r);
-        assert_eq!(l, std::array::from_fn(|i| (4992 + i) as f32));
-        assert_eq!(r, std::array::from_fn(|i| -((4992 + i) as f32)));
+        assert_eq!(l, std::array::from_fn(|i| (9992 + i) as f32));
+        assert_eq!(r, std::array::from_fn(|i| -((9992 + i) as f32)));
     }
 
     #[test]

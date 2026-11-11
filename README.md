@@ -129,7 +129,7 @@ block them. A Developer ID signature and notarisation are required for distribut
 
 | Check | Result |
 |---|---|
-| `cargo test --workspace` | 52 passed, 0 failed (34 DSP + 17 plugin + 1 trainer) |
+| `cargo test --workspace` | 53 passed, 0 failed (34 DSP + 18 plugin + 1 trainer) |
 | `cargo clippy --workspace --all-targets` | clean, except an upstream `block v0.1.6` future-incompat notice |
 | `clap-validator validate "Neural Master.clap"` | 44 tests: **30 passed, 4 failed, 10 skipped** |
 | Same validator on upstream `Crisp.clap` (same nih-plug rev) | 44 tests: **29 passed, 5 failed, 10 skipped** |
@@ -153,6 +153,7 @@ gating only, no overall programme windowing.
 src/lib.rs               plugin wrapper, params, AI blending, exports
 src/editor.rs            egui editor + telemetry readout
 src/spectrum.rs          GUI-side output spectrum (radix-2 FFT, 1/6-octave display, peak hold)
+src/meters.rs            GUI-side meter ballistics and peak hold
 src/vectorscope.rs       GUI-side vectorscope data (auto gain, output phase correlation)
 src/main.rs              standalone entry point
 dsp/src/analysis.rs      streaming feature extraction (allocation-free)
