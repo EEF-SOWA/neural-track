@@ -129,7 +129,7 @@ block them. A Developer ID signature and notarisation are required for distribut
 
 | Check | Result |
 |---|---|
-| `cargo test --workspace` | 54 passed, 0 failed (35 DSP + 18 plugin + 1 trainer) |
+| `cargo test --workspace` | 55 passed, 0 failed (36 DSP + 18 plugin + 1 trainer) |
 | `cargo clippy --workspace --all-targets` | clean, except an upstream `block v0.1.6` future-incompat notice |
 | `clap-validator validate "Neural Master.clap"` | 44 tests: **30 passed, 4 failed, 10 skipped** |
 | Same validator on upstream `Crisp.clap` (same nih-plug rev) | 44 tests: **29 passed, 5 failed, 10 skipped** |

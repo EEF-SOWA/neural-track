@@ -172,6 +172,9 @@ pub struct MasteringChain {
     tp_idx: usize,
     tp_coeffs: [[f32; TP_TAPS]; TP_PHASES],
     tp_last: f32,
+    /// Candidates delayed with the audio, so the output's true peak is candidate x applied gain.
+    tp_delay: [f32; LOOKAHEAD_SAMPLES],
+    tp_out: f32,
 
     /// Required-gain envelopes: fast (hold, then fast release) and slow (slow attack and release).
     lim_fast: f32,
@@ -241,6 +244,8 @@ impl MasteringChain {
             tp_idx: 0,
             tp_coeffs: interpolation_coeffs(),
             tp_last: 0.0,
+            tp_delay: [0.0; LOOKAHEAD_SAMPLES],
+            tp_out: 0.0,
             lim_fast: 1.0,
             lim_slow: 1.0,
             lim_hold: 0,
@@ -300,6 +305,8 @@ impl MasteringChain {
         self.tp_hist_r = [0.0; TP_TAPS];
         self.tp_idx = 0;
         self.tp_last = 0.0;
+        self.tp_delay = [0.0; LOOKAHEAD_SAMPLES];
+        self.tp_out = 0.0;
         (self.lim_fast, self.lim_slow, self.lim_hold) = (1.0, 1.0, 0);
         (self.min_ring, self.min_idx) = ([1.0; MIN_W], 0);
         (self.avg_ring, self.avg_idx, self.avg_sum) = ([1.0; AVG_W], 0, AVG_W as f64);
@@ -335,8 +342,13 @@ impl MasteringChain {
         self.target
     }
 
-    /// Most recent 4x-interpolated peak estimate (linear amplitude), for metering.
+    /// 4x-interpolated peak estimate of the output sample just produced (linear), for metering.
     pub fn true_peak(&self) -> f32 {
+        self.tp_out
+    }
+
+    /// The same estimate for the signal entering the limiter, before gain reduction.
+    pub fn input_true_peak(&self) -> f32 {
         self.tp_last
     }
 
@@ -444,12 +456,15 @@ impl MasteringChain {
         let delayed_r = self.delay_r[self.delay_idx];
         self.delay_l[self.delay_idx] = out_l;
         self.delay_r[self.delay_idx] = out_r;
+        let delayed_tp = std::mem::replace(&mut self.tp_delay[self.delay_idx], self.tp_last);
         self.delay_idx = (self.delay_idx + 1) % LOOKAHEAD_SAMPLES;
         if unity {
+            self.tp_out = delayed_tp;
             self.lim_gain = 1.0;
             return (delayed_l, delayed_r);
         }
         self.lim_gain = gain;
+        self.tp_out = (delayed_tp * gain).min(self.ceiling);
 
         let (ul, ur) = (delayed_l * gain, delayed_r * gain);
         if ul.abs().max(ur.abs()) > self.ceiling {
@@ -692,7 +707,7 @@ mod tests {
             let (l, _) = c.process(s, s);
             if i > 4096 {
                 sample_peak = sample_peak.max(s.abs());
-                isp_peak = isp_peak.max(c.true_peak());
+                isp_peak = isp_peak.max(c.input_true_peak());
                 output_peak = output_peak.max(l.abs());
             }
         }
@@ -816,6 +831,35 @@ mod tests {
             "quiet {quiet:.2} dB, loud {loud:.2} dB"
         );
         assert!(loud < -0.3, "it still compresses: {loud:.2} dB");
+    }
+
+    /// The meter reads what leaves the limiter: it stays under the ceiling while the input
+    /// estimate is above it.
+    #[test]
+    fn true_peak_meter_reads_the_output() {
+        let mut c = MasteringChain::new(48_000.0);
+        engaged(
+            &mut c,
+            ChainParams {
+                input_db: 12.0,
+                ceiling_db: -3.0,
+                ..ChainParams::default()
+            },
+        );
+        let (mut tp_in, mut tp_out) = (0.0f32, 0.0f32);
+        for i in 0..16_384 {
+            let s = 0.5 * (TAU * 997.0 * i as f32 / 48_000.0).sin();
+            c.process(s, s);
+            if i > 8192 {
+                tp_in = tp_in.max(c.input_true_peak());
+                tp_out = tp_out.max(c.true_peak());
+            }
+        }
+        assert!(tp_in > 1.5, "input {tp_in}");
+        assert!(
+            tp_out <= db_to_gain(-3.0) * 1.0001 && tp_out > 0.5,
+            "output {tp_out}"
+        );
     }
 
     #[test]
