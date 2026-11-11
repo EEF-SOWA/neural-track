@@ -75,6 +75,7 @@ Swap in weights trained on real mastered material by keeping the same six consta
 | `ai_assist` | Enable AI blending | on/off | on |
 | `ai_strength` | Manual ↔ AI crossfade | 0..100% | 80 |
 | `target_lufs` | Loudness target | -24..-8 | -14 |
+| `ai_hold` | Learn 10 s, then hold the AI suggestion | on/off | off |
 | `bypass` | 10 ms crossfaded bypass | on/off | off |
 | `gain_match` | A/B loudness match (see below) | on/off | off |
 | `bypass_eq` / `bypass_dyn` / `bypass_img` / `bypass_max` | Per-module bypass: that module's controls and the AI suggestion for them become neutral (maximizer: output 0 dB, ceiling 0 dBFS) | on/off | off |
@@ -124,7 +125,7 @@ block them. A Developer ID signature and notarisation are required for distribut
 
 | Check | Result |
 |---|---|
-| `cargo test --workspace` | 44 passed, 0 failed (31 DSP + 12 plugin + 1 trainer) |
+| `cargo test --workspace` | 45 passed, 0 failed (31 DSP + 13 plugin + 1 trainer) |
 | `cargo clippy --workspace --all-targets` | clean, except an upstream `block v0.1.6` future-incompat notice |
 | `clap-validator validate "Neural Master.clap"` | 44 tests: **30 passed, 4 failed, 10 skipped** |
 | Same validator on upstream `Crisp.clap` (same nih-plug rev) | 44 tests: **29 passed, 5 failed, 10 skipped** |

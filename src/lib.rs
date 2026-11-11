@@ -9,8 +9,8 @@
 use nih_plug::prelude::*;
 use nih_plug_egui::EguiState;
 use neural_master_dsp::{
-    target_trim_step, Analyzer, ChainParams, GainMatch, MasteringChain, Model, Settings,
-    LOOKAHEAD_SAMPLES,
+    features::N_FEATURES, target_trim_step, Analyzer, ChainParams, Features, GainMatch,
+    MasteringChain, Model, Settings, LOOKAHEAD_SAMPLES,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -24,6 +24,37 @@ const BYPASS_FADE_MS: f32 = 10.0;
 const SCOPE_LEN: usize = 4096;
 /// Loudness history points, one per analysis interval: 150 x 200 ms = 30 s.
 const HIST_LEN: usize = 150;
+/// Hold mode learns from this many non-silent analysis intervals: 50 x 200 ms = 10 s.
+const LEARN_STEPS: usize = 50;
+/// The analyzer reports silence as its -40 dB floor.
+const LEARN_GATE_DB: f32 = -39.5;
+
+/// Averages the first `LEARN_STEPS` non-silent snapshots after hold is switched on, so the
+/// settings come from one stable measurement instead of following the music.
+#[derive(Default)]
+struct Learner {
+    sum: [f32; N_FEATURES],
+    count: usize,
+    done: bool,
+}
+
+impl Learner {
+    /// Returns the averaged features once, on the step that completes the window.
+    fn push(&mut self, f: &Features) -> Option<Features> {
+        if self.done || f.loudness_db <= LEARN_GATE_DB {
+            return None;
+        }
+        for (s, v) in self.sum.iter_mut().zip(f.as_array()) {
+            *s += v;
+        }
+        self.count += 1;
+        if self.count < LEARN_STEPS {
+            return None;
+        }
+        self.done = true;
+        Some(Features::from_array(self.sum.map(|s| s / LEARN_STEPS as f32)))
+    }
+}
 
 /// Lock-free audio -> GUI telemetry. One relaxed store per value per analysis interval / buffer.
 pub struct Telemetry {
@@ -58,6 +89,8 @@ pub struct Telemetry {
     /// Closed-loop level trim towards the loudness target, and 1.0 when the target is out of reach.
     pub target_trim_db: AtomicF32,
     pub target_unreachable: AtomicF32,
+    /// -1 while following the music, 0..1 while learning, 1 once held.
+    pub learn_progress: AtomicF32,
     /// Post-chain mono samples for the GUI spectrum. One writer: the audio thread.
     scope: [AtomicF32; SCOPE_LEN],
     scope_pos: AtomicUsize,
@@ -97,6 +130,7 @@ impl Default for Telemetry {
             trim_wet_db: AtomicF32::new(0.0),
             target_trim_db: AtomicF32::new(0.0),
             target_unreachable: AtomicF32::new(0.0),
+            learn_progress: AtomicF32::new(-1.0),
             hist_in: std::array::from_fn(|_| AtomicF32::new(-70.0)),
             hist_out: std::array::from_fn(|_| AtomicF32::new(-70.0)),
             hist_pos: AtomicUsize::new(0),
@@ -180,6 +214,9 @@ pub struct NeuralMasterParams {
     pub ai_strength: FloatParam,
     #[id = "target_lufs"]
     pub target_lufs: FloatParam,
+    /// Learn for 10 s, then hold the suggestion instead of following the music.
+    #[id = "ai_hold"]
+    pub ai_hold: BoolParam,
     #[id = "bypass"]
     pub bypass: BoolParam,
     #[id = "gain_match"]
@@ -228,6 +265,7 @@ impl Default for NeuralMasterParams {
             .with_value_to_string(formatters::v2s_f32_percentage(0))
             .with_string_to_value(formatters::s2v_f32_percentage()),
             target_lufs: db_param("Target LUFS", -24.0, -8.0, -14.0),
+            ai_hold: BoolParam::new("AI Hold", false),
             bypass: BoolParam::new("Bypass", false),
             gain_match: BoolParam::new("Gain Match", false),
             bypass_eq: BoolParam::new("EQ Bypass", false),
@@ -248,6 +286,7 @@ pub struct NeuralMaster {
     last_ai: Settings,
     /// Closed-loop trim (dB) into the limiter that makes the output meet `target_lufs`.
     target_trim: f32,
+    learner: Learner,
 
     bypass_mix: f32,
     bypass_coeff: f32,
@@ -268,6 +307,7 @@ impl Default for NeuralMaster {
             matcher: GainMatch::new(48_000.0),
             last_ai: Settings::default(),
             target_trim: 0.0,
+            learner: Learner::default(),
             bypass_mix: 1.0,
             bypass_coeff: 0.01,
             analysis_interval: 9_600,
@@ -348,7 +388,19 @@ impl NeuralMaster {
         t.set(&t.high, features.high_ratio);
         t.set(&t.ai_active, if self.params.ai_assist.value() { 1.0 } else { 0.0 });
 
-        let ai = Model::infer_settings(&features);
+        let ai = if self.params.ai_hold.value() {
+            // Keep the last suggestion while learning, then replace it once with the learned one.
+            if let Some(learned) = self.learner.push(&features) {
+                self.last_ai = Model::infer_settings(&learned);
+            }
+            let progress = self.learner.count as f32 / LEARN_STEPS as f32;
+            t.set(&t.learn_progress, progress);
+            self.last_ai
+        } else {
+            self.learner = Learner::default();
+            t.set(&t.learn_progress, -1.0);
+            Model::infer_settings(&features)
+        };
         self.last_ai = ai;
         t.set(&t.ai_input, ai.input_db);
         t.set(&t.ai_low, ai.low_db);
@@ -446,6 +498,7 @@ impl Plugin for NeuralMaster {
         self.matcher.reset();
         self.last_ai = Settings::default();
         self.target_trim = 0.0;
+        self.learner = Learner::default();
         self.bypass_mix = 1.0;
         self.samples_to_analysis = self.analysis_interval;
         self.peak_in = 0.0;
@@ -606,6 +659,19 @@ mod tests {
         assert!(t.input_db > 4.0 && t.glue > 0.5 && t.width > 1.1 && t.output_db < 0.0, "{t:?}");
         assert!(build(true, true, true, true).is_unity());
         assert_eq!(build(false, false, false, true).ceiling_db, 0.0);
+    }
+
+    #[test]
+    fn hold_learns_once_from_the_average_of_non_silent_snapshots() {
+        let mut learner = Learner::default();
+        let at = |loudness_db: f32| Features { loudness_db, ..Features::default() };
+        assert!(learner.push(&at(-40.0)).is_none(), "silence must not count");
+        for i in 0..LEARN_STEPS - 1 {
+            assert!(learner.push(&at(if i % 2 == 0 { -20.0 } else { -10.0 })).is_none());
+        }
+        let learned = learner.push(&at(-15.0)).expect("window complete");
+        assert!((learned.loudness_db - -15.0).abs() < 0.3, "{}", learned.loudness_db);
+        assert!(learner.push(&at(-5.0)).is_none(), "learns only once");
     }
 
     #[test]

@@ -602,12 +602,12 @@ fn draw(
                 ui.horizontal(|ui| {
                     ui.label(small("STRENGTH", DIM));
                     ui.add(
-                        widgets::ParamSlider::for_param(&p.ai_strength, setter).with_width(120.0),
+                        widgets::ParamSlider::for_param(&p.ai_strength, setter).with_width(100.0),
                     );
                     ui.add_space(12.0);
                     ui.label(small("TARGET", DIM));
                     ui.add(
-                        widgets::ParamSlider::for_param(&p.target_lufs, setter).with_width(120.0),
+                        widgets::ParamSlider::for_param(&p.target_lufs, setter).with_width(100.0),
                     );
                     ui.add_space(12.0);
                     if ui
@@ -616,6 +616,20 @@ fn draw(
                     {
                         apply_ai(p, t, setter);
                     }
+                    ui.add_space(12.0);
+                    pill(ui, "HOLD", &p.ai_hold, setter);
+                    let progress = load(&t.learn_progress);
+                    let status = if progress < 0.0 {
+                        "FOLLOWING".to_string()
+                    } else if progress < 1.0 {
+                        format!("LEARNING {:.0}%", progress * 100.0)
+                    } else {
+                        "HELD".to_string()
+                    };
+                    ui.label(small(status, DIM)).on_hover_text(
+                        "HOLD listens to 10 s of non-silent audio, sets the suggestion once and keeps it. \
+                         Off: the suggestion follows the music every 200 ms.",
+                    );
                 });
                 ui.label(
                     RichText::new(format!(

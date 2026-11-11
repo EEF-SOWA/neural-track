@@ -107,15 +107,18 @@ Results (`render --strength 1`, integrated, built-in set):
 - **The inverted target response is gone.** Steady x1 now gives -13.7 at -14 and -10.7 at -9.
 - **Not fixed:** the first 200 ms after start are still an unlimited wire (see Phase A).
 
-## Phase C: learn, then hold (1–2 days)
+## Phase C: learn, then hold (built 2026-11-11)
 
-Settings that follow the music every 200 ms change the tone during a song. Ozone listens, sets,
-and stops.
-
-- A Learn state: average the features over the loudest N seconds, infer once, hold.
-- Keep the current continuous mode as an option.
-- `APPLY AI` already freezes a suggestion; this makes the suggestion itself stable.
-- Done when settings stay within 0.1 dB after Learn on the Phase A set.
+- New param `ai_hold` ("HOLD" in the assistant row). On: the plugin averages the analyzer
+  snapshots of the next 50 non-silent 200 ms intervals (10 s), infers once from the average and
+  keeps that suggestion until HOLD is switched off. While it learns, the previous suggestion
+  stays in place. The row shows FOLLOWING, LEARNING n % or HELD.
+- Off (default): unchanged, the suggestion follows the music every 200 ms.
+- The Phase B level loop keeps running in both modes; it moves level only, slowly.
+- Tested: silence is skipped, the average is used, and it learns only once. The settings cannot
+  move after learning (there is only one inference), so `render` was not extended to measure it.
+- Not built: picking the *loudest* 10 s. It takes the first 10 s of non-silent audio, so start
+  HOLD during a representative section.
 
 ## Phase D: limiter (3–4 days)
 
