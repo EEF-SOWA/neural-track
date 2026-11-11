@@ -25,6 +25,9 @@ const TP_LAG: usize = TP_TAPS / 2;
 /// exactly, so the averaged gain is at or below every required gain the delayed sample needs.
 const MIN_W: usize = LOOKAHEAD_SAMPLES + 1;
 const AVG_W: usize = LOOKAHEAD_SAMPLES + 1 - TP_LAG;
+/// Glue compressor knee width (dB) and the fraction of the average gain reduction made up.
+const GLUE_KNEE_DB: f32 = 6.0;
+const GLUE_MAKEUP: f32 = 0.5;
 /// Required gain is aimed 0.001 dB under the ceiling so rounding never reaches the clamp.
 const LIM_MARGIN: f32 = 0.999_885;
 
@@ -131,6 +134,11 @@ pub struct MasteringChain {
     a_slow: f32,
     a_env_attack: f32,
     a_env_release: f32,
+    /// Glue detector: 100 Hz sidechain high-pass, 10 ms RMS, 3 s level tracker, 1 s makeup average.
+    a_hp: f32,
+    a_rms: f32,
+    a_lvl: f32,
+    a_mk: f32,
 
     target: ChainParams,
     cur: ChainParams,
@@ -147,7 +155,10 @@ pub struct MasteringChain {
     lp_4000_l: f32,
     lp_200_r: f32,
     lp_4000_r: f32,
-    env: f32,
+    sc: [f32; 4],
+    rms_sq: f32,
+    lvl_sq: f32,
+    gr_db_avg: f32,
     gr: f32,
 
     /// Lookahead delay line. Reading before writing yields a delay of `LOOKAHEAD_SAMPLES`.
@@ -200,6 +211,10 @@ impl MasteringChain {
             a_slow: 0.0,
             a_env_attack: 0.0,
             a_env_release: 0.0,
+            a_hp: 0.0,
+            a_rms: 0.0,
+            a_lvl: 0.0,
+            a_mk: 0.0,
             target,
             cur: target,
             g_in: 1.0,
@@ -213,7 +228,10 @@ impl MasteringChain {
             lp_4000_l: 0.0,
             lp_200_r: 0.0,
             lp_4000_r: 0.0,
-            env: 0.0,
+            sc: [0.0; 4],
+            rms_sq: 0.0,
+            lvl_sq: 0.0,
+            gr_db_avg: 0.0,
             gr: 1.0,
             delay_l: [0.0; LOOKAHEAD_SAMPLES],
             delay_r: [0.0; LOOKAHEAD_SAMPLES],
@@ -252,6 +270,10 @@ impl MasteringChain {
         self.a_slow = 1.0 - (-1.0 / (0.120 * sr)).exp();
         self.a_env_attack = 1.0 - (-1.0 / (0.005 * sr)).exp();
         self.a_env_release = 1.0 - (-1.0 / (0.150 * sr)).exp();
+        self.a_hp = 1.0 / (1.0 + TAU * 100.0 / sr);
+        self.a_rms = 1.0 - (-1.0 / (0.010 * sr)).exp();
+        self.a_lvl = 1.0 - (-1.0 / (3.0 * sr)).exp();
+        self.a_mk = 1.0 - (-1.0 / (1.0 * sr)).exp();
         // A 20 ms hold bridges the half-cycles of bass down to 25 Hz.
         self.hold_len = (0.020 * sr) as usize;
         self.a_lim_fast = 1.0 - (-1.0 / (0.040 * sr)).exp();
@@ -269,7 +291,7 @@ impl MasteringChain {
         self.lp_4000_l = 0.0;
         self.lp_200_r = 0.0;
         self.lp_4000_r = 0.0;
-        self.env = 0.0;
+        (self.sc, self.rms_sq, self.lvl_sq, self.gr_db_avg) = ([0.0; 4], 0.0, 0.0, 0.0);
         self.gr = 1.0;
         self.delay_l = [0.0; LOOKAHEAD_SAMPLES];
         self.delay_r = [0.0; LOOKAHEAD_SAMPLES];
@@ -462,27 +484,41 @@ impl MasteringChain {
         let mut out_r =
             (low_r * self.g_low + mid_r * self.g_mid + high_r * self.g_high) * self.g_in;
 
-        // 4. Glue compressor: peak envelope, soft ratio, modest auto-makeup.
-        let detector = out_l.abs().max(out_r.abs());
-        self.env = flush(if detector > self.env {
-            detector
+        // 4. Glue compressor: 100 Hz sidechain, stereo-linked 10 ms RMS, soft knee, threshold
+        // relative to the 3 s mean level so `glue` acts the same at any input level, makeup from
+        // the measured average gain reduction.
+        let [xl, yl, xr, yr] = self.sc;
+        let (hl, hr) = (self.a_hp * (yl + out_l - xl), self.a_hp * (yr + out_r - xr));
+        self.sc = [out_l, hl, out_r, hr];
+        let power = 0.5 * (hl * hl + hr * hr);
+        self.rms_sq = flush(self.rms_sq + self.a_rms * (power - self.rms_sq));
+        if self.lvl_sq == 0.0 {
+            self.lvl_sq = power;
+        }
+        self.lvl_sq = flush(self.lvl_sq + self.a_lvl * (power - self.lvl_sq));
+        let glue = self.cur.glue;
+        let gr_db = if glue < 1e-4 || self.rms_sq < 1e-12 {
+            0.0
         } else {
-            self.env + self.a_env_release * (detector - self.env)
-        });
-        let threshold = db_to_gain(-6.0 - 24.0 * self.cur.glue);
-        let ratio = 2.0 + 8.0 * self.cur.glue;
-        let gr_target = if self.cur.glue < 1e-4 || self.env <= threshold {
-            1.0
-        } else {
-            (self.env / threshold).powf(1.0 / ratio - 1.0)
+            let over = 10.0 * (self.rms_sq / self.lvl_sq).log10() + 1.0 + 6.0 * glue;
+            let slope = 1.0 / (1.5 + 3.5 * glue) - 1.0;
+            if 2.0 * over < -GLUE_KNEE_DB {
+                0.0
+            } else if 2.0 * over <= GLUE_KNEE_DB {
+                slope * (over + 0.5 * GLUE_KNEE_DB).powi(2) / (2.0 * GLUE_KNEE_DB)
+            } else {
+                slope * over
+            }
         };
+        let gr_target = db_to_gain(gr_db);
         let a = if gr_target < self.gr {
             self.a_env_attack
         } else {
             self.a_env_release
         };
         self.gr = flush(self.gr + a * (gr_target - self.gr));
-        let comp_gain = self.gr * (1.0 + 0.25 * self.cur.glue);
+        self.gr_db_avg = flush(self.gr_db_avg + self.a_mk * (gr_db - self.gr_db_avg));
+        let comp_gain = self.gr * db_to_gain(-GLUE_MAKEUP * self.gr_db_avg);
         out_l *= comp_gain;
         out_r *= comp_gain;
 
@@ -748,6 +784,38 @@ mod tests {
             }
         }
         assert!(out_peak < in_peak * 0.9, "in {in_peak} out {out_peak}");
+    }
+
+    /// Phase E: the same `glue` takes the same gain off a pulsing signal at -30 and -10 dB.
+    #[test]
+    fn glue_acts_the_same_at_any_input_level() {
+        let net_db = |amp: f32| {
+            let mut c = MasteringChain::new(48_000.0);
+            engaged(
+                &mut c,
+                ChainParams {
+                    glue: 0.7,
+                    ceiling_db: 0.0,
+                    ..ChainParams::default()
+                },
+            );
+            let (mut i2, mut o2) = (0.0f64, 0.0f64);
+            for i in 0..(48_000 * 12) {
+                let t = i as f32 / 48_000.0;
+                let s = amp * (0.55 + 0.45 * (TAU * 2.0 * t).sin()) * (TAU * 220.0 * t).sin();
+                let (l, _) = c.process(s, s);
+                if i >= 48_000 * 6 {
+                    (i2, o2) = (i2 + (s * s) as f64, o2 + (l * l) as f64);
+                }
+            }
+            10.0 * (o2 / i2).log10()
+        };
+        let (quiet, loud) = (net_db(0.03), net_db(0.3));
+        assert!(
+            (quiet - loud).abs() < 1.0,
+            "quiet {quiet:.2} dB, loud {loud:.2} dB"
+        );
+        assert!(loud < -0.3, "it still compresses: {loud:.2} dB");
     }
 
     #[test]

@@ -157,17 +157,19 @@ was late. The clamp was clipping.
 - Not measured: pumping on real music, and CPU (the window scan is about 100 compares per
   sample).
 
-## Phase E: glue compressor (2–3 days)
+## Phase E: glue compressor (built 2026-11-12)
 
-Now: peak detector, hard knee, threshold fixed in dBFS (-6 to -30), no sidechain filter, makeup
-`1 + 0.25·glue`.
+Was: peak detector, hard knee, threshold fixed in dBFS, no sidechain filter, makeup `1 + 0.25·glue`.
 
-- Threshold relative to the measured loudness, so the same `glue` acts the same on quiet and
-  loud mixes.
-- RMS detector, soft knee, sidechain high-pass near 100 Hz so the kick does not pump the mix.
-- Makeup from the measured gain reduction instead of a constant.
-- Done when gain reduction at a given `glue` varies by less than 1 dB across input levels
-  from -30 to -10 LUFS.
+- Detector: 100 Hz sidechain high-pass, stereo-linked 10 ms RMS, 6 dB soft knee.
+- Threshold is `mean level (3 s) - 1 dB - 6 dB·glue`, ratio `1.5 + 3.5·glue`, so the same `glue`
+  acts the same on quiet and loud mixes.
+- Makeup is half of the measured average gain reduction (1 s average).
+- Test `glue_acts_the_same_at_any_input_level`: net gain at glue 0.7 differs by less than 1 dB
+  between a pulsing signal at -30 and -10 dB.
+- Render set at -14 LUFS stays within 0.7 dB of target. Not measured: pumping on real music, CPU
+  (two `log10` and two `powf` per sample), and a listening comparison. The constants (1 dB / 6 dB
+  offset, ratio, half makeup) are first guesses.
 
 ## Phase F: equalizer filters (3–5 days)
 
