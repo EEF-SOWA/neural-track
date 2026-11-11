@@ -41,7 +41,7 @@ cargo run --release -p neural-master-train -- render [--target -14] [--strength 
   four levels) through the plugin's own path: analyzer, model every 200 ms, chain, manual
   controls at unity, ceiling -1 dB. `--out` writes the processed audio as 32-bit float WAV.
 - Prints per signal: integrated loudness in and out (new `integrated_lufs`, gated over the whole
-  signal), miss against the target, output sample peak, share of samples at the ceiling, and how
+  signal), miss against the target, output sample peak, samples the limiter's hard clamp had to change (since Phase D; before, the share of samples at the ceiling), and how
   far input gain, the largest EQ band and output trim move after the first 5 s.
 - Spectral distance to the input is not built yet; it comes with Phase G.
 - shortcut: the render mirrors `NeuralMaster::process` by hand, so a change there must be
@@ -120,18 +120,42 @@ Results (`render --strength 1`, integrated, built-in set):
 - Not built: picking the *loudest* 10 s. It takes the first 10 s of non-silent audio, so start
   HOLD during a representative section.
 
-## Phase D: limiter (3–4 days)
+## Phase D: limiter (built 2026-11-12)
 
-Now: one smoothed gain from a decaying peak, 2 ms lookahead, one release time, and a hard clamp
-when the gain is late. The clamp is clipping.
+Before: one smoothed gain from a decaying peak, one 50 ms release, and a hard clamp when the gain
+was late. The clamp was clipping.
 
-- Replace it with a sliding-window minimum over the lookahead, smoothed so the gain reaches its
-  target exactly when the peak arrives. The clamp then stays as a backstop that never fires.
-- Two-stage release (fast for transients, slow for sustained level) to cut pumping.
-- Longer interpolation filter for the true-peak estimate (now 8 taps, 3 phases).
-- This matters more after Phase B, which will drive the limiter harder.
-- Done when the clamp count is zero on the test set and distortion on a bass sine at 6 dB of
-  reduction is lower than now.
+- Required gain per sample (0.001 dB under the ceiling) → fast stage (instant down, 20 ms hold,
+  40 ms release) and slow stage (80 ms attack, 250 ms release), take the lower → sliding minimum
+  over the lookahead → moving average. The window lengths plus the interpolator's 4-sample lag
+  fit the 96-sample delay, so the gain is fully down when the peak leaves the delay line. The
+  clamp stays as a counted backstop (`MasteringChain::clamp_count`, the `clamps` column in
+  `render`).
+- **Bug fixed: the true-peak interpolator never looked halfway between samples.** Its three
+  phases sat at 0, ¼ and ¾ instead of ¼, ½ and ¾, so a peak exactly between two samples could
+  pass up to about 0.7 dB over the ceiling. The test now covers both cases.
+- **Bug fixed: the wire and bypass were 2 ms early.** The processed path was delayed by the
+  lookahead and the reported latency, the unity wire and the dry/bypass path were not, so
+  switching bypass jumped 2 ms and the 10 ms crossfade summed two offset copies. Every path is now
+  delayed by 96 samples; the wire is bit-exact after that delay.
+- **Fixed: the first 200 ms were an unlimited wire.** With the assistant on, the chain now limits
+  even at unity settings (`set_always_limit`), before the first suggestion.
+- Not done: a longer interpolation filter. With the phase fix, the 8-tap filter reads a
+  half-sample peak at fs/4 within the test's 3 %.
+
+| Measure | Before | Now |
+|---|---|---|
+| THD, 50 Hz sine, 6 dB of limiting | 0.56 % | 0.002 % |
+| THD, 100 Hz sine, 6 dB of limiting | 0.18 % | 0.003 % |
+| Clamped samples, built-in set, target -14 / -9 | up to 52 / 354 per signal | 0 / 0 |
+| Output peak, steady x3 (input above 0 dBFS) | +0.7 dBFS | -1.1 dBFS |
+
+- The sine figures are a best case: a steady sine needs the same gain every cycle.
+- Loudness at -14 is unchanged (within 0.2 dB). At -9 the rows land 0.2–0.4 dB quieter, because
+  the clipping that used to add level is gone. They were already reported out of reach; the 4 dB
+  limiting budget in Phase B is unchanged and is still a product decision.
+- Not measured: pumping on real music, and CPU (the window scan is about 100 compares per
+  sample).
 
 ## Phase E: glue compressor (2–3 days)
 
@@ -182,7 +206,7 @@ labelled data for the EQ.
 
 ## Order and dependencies
 
-A → B → C first: about a week, and it fixes what users hear first (wrong loudness, moving tone).
+A → B → C → D are built. A → B → C first: about a week, and it fixes what users hear first (wrong loudness, moving tone).
 D before pushing loudness hard. E and F are independent. G depends on F. H is independent.
 
 Not planned: multiband dynamics, linear-phase EQ, oversampled processing, certified BS.1770

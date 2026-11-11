@@ -288,6 +288,9 @@ pub struct NeuralMaster {
     target_trim: f32,
     learner: Learner,
 
+    /// The dry path, delayed like the chain so bypass and its crossfade line up with the wet path.
+    dry_delay: [(f32, f32); LOOKAHEAD_SAMPLES],
+    dry_idx: usize,
     bypass_mix: f32,
     bypass_coeff: f32,
     analysis_interval: usize,
@@ -308,6 +311,8 @@ impl Default for NeuralMaster {
             last_ai: Settings::default(),
             target_trim: 0.0,
             learner: Learner::default(),
+            dry_delay: [(0.0, 0.0); LOOKAHEAD_SAMPLES],
+            dry_idx: 0,
             bypass_mix: 1.0,
             bypass_coeff: 0.01,
             analysis_interval: 9_600,
@@ -371,6 +376,8 @@ impl NeuralMaster {
         if strength > 0.0 {
             target.output_db += self.target_trim;
         }
+        // Before the first suggestion the AI target is neutral; the ceiling must hold anyway.
+        self.chain.set_always_limit(strength > 0.0);
         self.chain.set_target(target);
     }
 
@@ -483,8 +490,8 @@ impl Plugin for NeuralMaster {
         self.analyzer.prepare(sr);
         self.chain.prepare(sr);
         self.matcher.prepare(sr);
-        // The lookahead limiter is engaged whenever the chain is not a wire. Report the constant
-        // delay so the DAW can compensate it.
+        // Every path, the wire and bypass included, is delayed by the lookahead. Report it so the
+        // DAW can compensate.
         context.set_latency_samples(LOOKAHEAD_SAMPLES as u32);
         self.analysis_interval = ((sr * ANALYSIS_INTERVAL_MS / 1000.0) as usize).max(1);
         self.samples_to_analysis = self.analysis_interval;
@@ -499,6 +506,8 @@ impl Plugin for NeuralMaster {
         self.last_ai = Settings::default();
         self.target_trim = 0.0;
         self.learner = Learner::default();
+        self.dry_delay = [(0.0, 0.0); LOOKAHEAD_SAMPLES];
+        self.dry_idx = 0;
         self.bypass_mix = 1.0;
         self.samples_to_analysis = self.analysis_interval;
         self.peak_in = 0.0;
@@ -543,6 +552,8 @@ impl Plugin for NeuralMaster {
             }
 
             let (wet_l, wet_r) = self.chain.process(l, r);
+            let (l, r) = std::mem::replace(&mut self.dry_delay[self.dry_idx], (l, r));
+            self.dry_idx = (self.dry_idx + 1) % LOOKAHEAD_SAMPLES;
             // Both paths are measured before any trim and before the bypass mix.
             let (gain_dry, gain_wet) = self.matcher.process((l, r), (wet_l, wet_r), match_on);
             self.true_peak = self.true_peak.max(self.chain.true_peak() * gain_wet);

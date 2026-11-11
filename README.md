@@ -33,8 +33,11 @@ never predicted by the model.
 
 The output stage is a **true-peak lookahead limiter**: peaks are detected on a 4× windowed-sinc
 interpolated signal, and the audio is delayed 96 samples (2 ms at 48 kHz) while a gain envelope
-computed from the leading signal pulls it under the ceiling. The plugin reports the constant
-latency to the host via `set_latency_samples`.
+computed from the leading signal pulls it under the ceiling (hold and two-stage release, then a
+sliding minimum and a moving average over the lookahead, so the gain is down before the peak
+arrives; the hard clamp is only a backstop). Every path, including the unity wire and bypass, is
+delayed by the same 96 samples, and the plugin reports that latency via `set_latency_samples`.
+While the assistant is on, the limiter runs even before the first suggestion.
 
 ## AI model
 
@@ -80,7 +83,8 @@ Swap in weights trained on real mastered material by keeping the same six consta
 | `gain_match` | A/B loudness match (see below) | on/off | off |
 | `bypass_eq` / `bypass_dyn` / `bypass_img` / `bypass_max` | Per-module bypass: that module's controls and the AI suggestion for them become neutral (maximizer: output 0 dB, ceiling 0 dBFS) | on/off | off |
 
-At every default setting the chain is a bit-exact wire (gain match is off by default). Enabling AI (the default) or moving any
+With AI off and every control at its default the chain is a bit-exact wire, delayed by the
+96-sample lookahead (gain match is off by default). Enabling AI (the default) or moving any
 control engages the processing. Bypass uses a 10 ms crossfade.
 
 ### Gain match
@@ -125,7 +129,7 @@ block them. A Developer ID signature and notarisation are required for distribut
 
 | Check | Result |
 |---|---|
-| `cargo test --workspace` | 45 passed, 0 failed (31 DSP + 13 plugin + 1 trainer) |
+| `cargo test --workspace` | 48 passed, 0 failed (34 DSP + 13 plugin + 1 trainer) |
 | `cargo clippy --workspace --all-targets` | clean, except an upstream `block v0.1.6` future-incompat notice |
 | `clap-validator validate "Neural Master.clap"` | 44 tests: **30 passed, 4 failed, 10 skipped** |
 | Same validator on upstream `Crisp.clap` (same nih-plug rev) | 44 tests: **29 passed, 5 failed, 10 skipped** |

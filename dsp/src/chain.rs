@@ -7,8 +7,11 @@
 //!
 //! The limiter detects inter-sample peaks with a 4x Lanczos-windowed sinc interpolator (8 taps,
 //! 3 fractional phases), delays the audio by [`LOOKAHEAD_SAMPLES`] and applies a gain envelope
-//! computed from the *leading* signal. Hosts must be told about that latency via
-//! `InitContext::set_latency_samples`.
+//! computed from the *leading* signal: the required gain gets a hold and a two-stage release,
+//! then a sliding minimum and a moving average over the lookahead, so the gain is fully down when
+//! the peak leaves the delay line. The hard clamp after it is a counted backstop. Every path,
+//! the unity wire included, is delayed by the same amount. Hosts must be told about that latency
+//! via `InitContext::set_latency_samples`.
 
 use std::f32::consts::{PI, TAU};
 
@@ -16,6 +19,14 @@ use std::f32::consts::{PI, TAU};
 pub const LOOKAHEAD_SAMPLES: usize = 96;
 const TP_TAPS: usize = 8;
 const TP_PHASES: usize = 3;
+/// The interpolator reports peaks up to this many samples behind the newest one.
+const TP_LAG: usize = TP_TAPS / 2;
+/// Sliding-minimum and moving-average lengths. Together with `TP_LAG` they fit the lookahead
+/// exactly, so the averaged gain is at or below every required gain the delayed sample needs.
+const MIN_W: usize = LOOKAHEAD_SAMPLES + 1;
+const AVG_W: usize = LOOKAHEAD_SAMPLES + 1 - TP_LAG;
+/// Required gain is aimed 0.001 dB under the ceiling so rounding never reaches the clamp.
+const LIM_MARGIN: f32 = 0.999_885;
 
 fn flush(v: f32) -> f32 {
     if v.abs() < 1e-30 {
@@ -48,13 +59,15 @@ fn lanczos(x: f32, a: f32) -> f32 {
     }
 }
 
-/// Three fractional-delay FIRs estimating the waveform at 1/4, 1/2 and 3/4 of a sample.
+/// Three fractional-delay FIRs estimating the waveform at 1/4, 1/2 and 3/4 of the way between
+/// the two centre taps.
 /// Sample-rate independent, so these can be computed once in `prepare()`.
 fn interpolation_coeffs() -> [[f32; TP_TAPS]; TP_PHASES] {
     let mut coeffs = [[0.0f32; TP_TAPS]; TP_PHASES];
     let center = (TP_TAPS as f32 - 1.0) * 0.5;
     for p in 0..TP_PHASES {
-        let d = (p + 1) as f32 / (TP_PHASES + 1) as f32;
+        // Offsets around the half-sample centre: -1/4, 0, +1/4.
+        let d = (p + 1) as f32 / (TP_PHASES + 1) as f32 - 0.5;
         let mut sum = 0.0;
         for k in 0..TP_TAPS {
             let w = lanczos(k as f32 - center + d, 4.0);
@@ -147,12 +160,27 @@ pub struct MasteringChain {
     tp_hist_r: [f32; TP_TAPS],
     tp_idx: usize,
     tp_coeffs: [[f32; TP_TAPS]; TP_PHASES],
-    tp_peak: f32,
     tp_last: f32,
-    tp_peak_decay: f32,
+
+    /// Required-gain envelopes: fast (hold, then fast release) and slow (slow attack and release).
+    lim_fast: f32,
+    lim_slow: f32,
+    lim_hold: usize,
+    hold_len: usize,
+    a_lim_fast: f32,
+    a_slow_attack: f32,
+    a_slow_release: f32,
+    min_ring: [f32; MIN_W],
+    min_idx: usize,
+    avg_ring: [f32; AVG_W],
+    avg_idx: usize,
+    avg_sum: f64,
+    /// Gain applied to the last output sample (1.0 at the unity wire).
     lim_gain: f32,
-    a_lim_attack: f32,
-    a_lim_release: f32,
+    /// Limit even when every control is at unity (the assistant is on but has not suggested yet).
+    always_limit: bool,
+    /// Output samples the hard clamp had to change. Zero when the gain envelope did its job.
+    clamps: u64,
 }
 
 impl Default for MasteringChain {
@@ -194,12 +222,22 @@ impl MasteringChain {
             tp_hist_r: [0.0; TP_TAPS],
             tp_idx: 0,
             tp_coeffs: interpolation_coeffs(),
-            tp_peak: 0.0,
             tp_last: 0.0,
-            tp_peak_decay: 0.0,
+            lim_fast: 1.0,
+            lim_slow: 1.0,
+            lim_hold: 0,
+            hold_len: 0,
+            a_lim_fast: 0.0,
+            a_slow_attack: 0.0,
+            a_slow_release: 0.0,
+            min_ring: [1.0; MIN_W],
+            min_idx: 0,
+            avg_ring: [1.0; AVG_W],
+            avg_idx: 0,
+            avg_sum: AVG_W as f64,
             lim_gain: 1.0,
-            a_lim_attack: 0.0,
-            a_lim_release: 0.0,
+            always_limit: false,
+            clamps: 0,
         };
         this.prepare(sample_rate);
         this
@@ -214,9 +252,11 @@ impl MasteringChain {
         self.a_slow = 1.0 - (-1.0 / (0.120 * sr)).exp();
         self.a_env_attack = 1.0 - (-1.0 / (0.005 * sr)).exp();
         self.a_env_release = 1.0 - (-1.0 / (0.150 * sr)).exp();
-        self.tp_peak_decay = 0.25f32.powf(1.0 / (0.050 * sr));
-        self.a_lim_attack = 1.0 - (-1.0 / (0.0005 * sr)).exp();
-        self.a_lim_release = 1.0 - (-1.0 / (0.050 * sr)).exp();
+        // A 20 ms hold bridges the half-cycles of bass down to 25 Hz.
+        self.hold_len = (0.020 * sr) as usize;
+        self.a_lim_fast = 1.0 - (-1.0 / (0.040 * sr)).exp();
+        self.a_slow_attack = 1.0 - (-1.0 / (0.080 * sr)).exp();
+        self.a_slow_release = 1.0 - (-1.0 / (0.250 * sr)).exp();
         self.tp_coeffs = interpolation_coeffs();
         self.last_db = [f32::NAN; 6];
         self.refresh_gains();
@@ -237,8 +277,10 @@ impl MasteringChain {
         self.tp_hist_l = [0.0; TP_TAPS];
         self.tp_hist_r = [0.0; TP_TAPS];
         self.tp_idx = 0;
-        self.tp_peak = 0.0;
         self.tp_last = 0.0;
+        (self.lim_fast, self.lim_slow, self.lim_hold) = (1.0, 1.0, 0);
+        (self.min_ring, self.min_idx) = ([1.0; MIN_W], 0);
+        (self.avg_ring, self.avg_idx, self.avg_sum) = ([1.0; AVG_W], 0, AVG_W as f64);
         self.lim_gain = 1.0;
         self.refresh_gains();
     }
@@ -257,6 +299,12 @@ impl MasteringChain {
         };
     }
 
+    /// Keep the limiter on at unity settings. The plugin sets this while the assistant is on, so
+    /// the ceiling holds before the first suggestion arrives.
+    pub fn set_always_limit(&mut self, on: bool) {
+        self.always_limit = on;
+    }
+
     pub fn current(&self) -> ChainParams {
         self.cur
     }
@@ -270,9 +318,14 @@ impl MasteringChain {
         self.tp_last
     }
 
-    /// Current limiter gain reduction (1.0 = no reduction).
+    /// Limiter gain applied to the last sample (1.0 = no reduction).
     pub fn limiter_gain(&self) -> f32 {
         self.lim_gain
+    }
+
+    /// Output samples the hard clamp had to change since construction.
+    pub fn clamp_count(&self) -> u64 {
+        self.clamps
     }
 
     /// Recompute gain factors only when a dB value has actually moved. During steady state this
@@ -355,15 +408,54 @@ impl MasteringChain {
         // 2. Keep the band-split state warm even when bypassed, so re-engaging does not click.
         let (low_l, mid_l, high_l) = self.split(l, true);
         let (low_r, mid_r, high_r) = self.split(r, false);
-        if self.target.is_unity() && self.cur.is_unity() {
-            // Keep the limiter delay line current in bypass so re-engaging never replays stale audio.
-            self.delay_l[self.delay_idx] = l;
-            self.delay_r[self.delay_idx] = r;
-            self.delay_idx = (self.delay_idx + 1) % LOOKAHEAD_SAMPLES;
-            self.tp_last = l.abs().max(r.abs());
-            return (l, r);
-        }
+        let unity = !self.always_limit && self.target.is_unity() && self.cur.is_unity();
+        let (out_l, out_r) = if unity {
+            (l, r)
+        } else {
+            self.color(low_l, mid_l, high_l, low_r, mid_r, high_r)
+        };
 
+        // 6. True-peak lookahead limiter. The detector also runs at unity, so re-engaging finds
+        //    the delay line already measured.
+        let gain = self.limiter_envelope(out_l, out_r);
+        let delayed_l = self.delay_l[self.delay_idx];
+        let delayed_r = self.delay_r[self.delay_idx];
+        self.delay_l[self.delay_idx] = out_l;
+        self.delay_r[self.delay_idx] = out_r;
+        self.delay_idx = (self.delay_idx + 1) % LOOKAHEAD_SAMPLES;
+        if unity {
+            self.lim_gain = 1.0;
+            return (delayed_l, delayed_r);
+        }
+        self.lim_gain = gain;
+
+        let (ul, ur) = (delayed_l * gain, delayed_r * gain);
+        if ul.abs().max(ur.abs()) > self.ceiling {
+            self.clamps += 1;
+        }
+        let mut ol = ul.clamp(-self.ceiling, self.ceiling);
+        let mut or = ur.clamp(-self.ceiling, self.ceiling);
+        if !ol.is_finite() {
+            ol = 0.0;
+        }
+        if !or.is_finite() {
+            or = 0.0;
+        }
+        (ol, or)
+    }
+
+    /// Steps 3-5: parallel EQ and input gain, glue compressor, width and output gain.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn color(
+        &mut self,
+        low_l: f32,
+        mid_l: f32,
+        high_l: f32,
+        low_r: f32,
+        mid_r: f32,
+        high_r: f32,
+    ) -> (f32, f32) {
         // 3. Parallel EQ + input gain.
         let mut out_l =
             (low_l * self.g_low + mid_l * self.g_mid + high_l * self.g_high) * self.g_in;
@@ -397,45 +489,50 @@ impl MasteringChain {
         // 5. Mid/side width.
         let mid = 0.5 * (out_l + out_r);
         let side = 0.5 * (out_l - out_r) * self.cur.width;
-        out_l = (mid + side) * self.g_out;
-        out_r = (mid - side) * self.g_out;
+        ((mid + side) * self.g_out, (mid - side) * self.g_out)
+    }
 
-        // 6. True-peak lookahead limiter. Gain is derived from the *leading* signal, then applied
-        //    to audio delayed by LOOKAHEAD_SAMPLES. A hard clamp is the final backstop.
-        let candidate = self.true_peak_candidate(out_l, out_r);
+    /// Gain for the sample leaving the delay line now, from the sample entering it.
+    #[inline]
+    fn limiter_envelope(&mut self, l: f32, r: f32) -> f32 {
+        let candidate = self.true_peak_candidate(l, r);
         self.tp_last = candidate;
-        self.tp_peak = flush(if candidate > self.tp_peak {
-            candidate
-        } else {
-            self.tp_peak * self.tp_peak_decay
-        });
-        let target_gain = if self.tp_peak > self.ceiling {
-            (self.ceiling / self.tp_peak).min(1.0)
+        let req = if candidate * LIM_MARGIN > self.ceiling {
+            self.ceiling * LIM_MARGIN / candidate
         } else {
             1.0
         };
-        let a_lim = if target_gain < self.lim_gain {
-            self.a_lim_attack
+        // Fast stage: instant down, hold, then release. Slow stage: rides sustained reduction so
+        // the fast stage cannot pump between bass half-cycles. Both only release upwards, so their
+        // minimum never exceeds `req`.
+        // A peak within 0.1 dB of the held gain re-arms the hold, so repeating peaks do not
+        // release between them.
+        if req < 1.0 && req <= self.lim_fast * 1.0116 {
+            (self.lim_fast, self.lim_hold) = (self.lim_fast.min(req), self.hold_len);
+        } else if self.lim_hold > 0 {
+            self.lim_hold -= 1;
         } else {
-            self.a_lim_release
+            self.lim_fast += self.a_lim_fast * (req - self.lim_fast);
+        }
+        let a = if req < self.lim_slow {
+            self.a_slow_attack
+        } else {
+            self.a_slow_release
         };
-        self.lim_gain = flush(self.lim_gain + a_lim * (target_gain - self.lim_gain));
+        self.lim_slow += a * (req - self.lim_slow);
+        let g = self.lim_fast.min(self.lim_slow);
 
-        let delayed_l = self.delay_l[self.delay_idx];
-        let delayed_r = self.delay_r[self.delay_idx];
-        self.delay_l[self.delay_idx] = out_l;
-        self.delay_r[self.delay_idx] = out_r;
-        self.delay_idx = (self.delay_idx + 1) % LOOKAHEAD_SAMPLES;
-
-        let mut ol = (delayed_l * self.lim_gain).clamp(-self.ceiling, self.ceiling);
-        let mut or = (delayed_r * self.lim_gain).clamp(-self.ceiling, self.ceiling);
-        if !ol.is_finite() {
-            ol = 0.0;
-        }
-        if !or.is_finite() {
-            or = 0.0;
-        }
-        (ol, or)
+        // Sliding minimum, then a moving average: the gain ramps down over the lookahead and is
+        // fully down when the peak arrives. shortcut: naive O(window) scan, about 100 compares
+        // per sample; switch to a monotonic deque if the lookahead grows.
+        self.min_ring[self.min_idx] = g;
+        self.min_idx = (self.min_idx + 1) % MIN_W;
+        let held = self.min_ring.iter().fold(1.0f32, |m, &v| m.min(v));
+        self.avg_sum += held as f64 - self.avg_ring[self.avg_idx] as f64;
+        self.avg_ring[self.avg_idx] = held;
+        self.avg_idx = (self.avg_idx + 1) % AVG_W;
+        // f64 keeps the add/subtract running sum exact for f32 gains; LIM_MARGIN covers rounding.
+        (self.avg_sum / AVG_W as f64) as f32
     }
 }
 
@@ -448,16 +545,60 @@ mod tests {
         chain.reset();
     }
 
+    fn input(i: usize) -> (f32, f32) {
+        (
+            (i as f32 * 0.031).sin() * 0.7,
+            (i as f32 * 0.017).cos() * 0.4,
+        )
+    }
+
+    /// The wire carries the same latency as the processed path, so the reported latency holds.
     #[test]
-    fn unity_is_bit_exact() {
+    fn unity_is_bit_exact_after_the_lookahead() {
         let mut c = MasteringChain::new(48_000.0);
         for i in 0..2048 {
-            let l = (i as f32 * 0.031).sin() * 0.7;
-            let r = (i as f32 * 0.017).cos() * 0.4;
+            let (l, r) = input(i);
             let (ol, or) = c.process(l, r);
-            assert_eq!(ol, l);
-            assert_eq!(or, r);
+            let want = if i < LOOKAHEAD_SAMPLES {
+                (0.0, 0.0)
+            } else {
+                input(i - LOOKAHEAD_SAMPLES)
+            };
+            assert_eq!((ol, or), want, "sample {i}");
         }
+    }
+
+    /// Engaging mid-signal neither repeats nor skips audio: no step bigger than the signal's own.
+    #[test]
+    fn engaging_from_unity_does_not_jump() {
+        let mut c = MasteringChain::new(48_000.0);
+        let mut prev = 0.0f32;
+        for i in 0..4096 {
+            if i == 2000 {
+                c.set_always_limit(true);
+            }
+            let s = 0.5 * (TAU * 100.0 * i as f32 / 48_000.0).sin();
+            let (l, _) = c.process(s, s);
+            if i > LOOKAHEAD_SAMPLES + 1 {
+                assert!((l - prev).abs() < 0.01, "step {i}: {prev} -> {l}");
+            }
+            prev = l;
+        }
+    }
+
+    /// With the assistant on, a hot signal is limited from the first sample, not after the first
+    /// suggestion.
+    #[test]
+    fn always_limit_holds_the_ceiling_at_unity() {
+        let mut c = MasteringChain::new(48_000.0);
+        c.set_always_limit(true);
+        let ceiling = db_to_gain(-1.0);
+        for i in 0..4096 {
+            let s = 1.0 * (TAU * 1000.0 * i as f32 / 48_000.0).sin();
+            let (l, _) = c.process(s, s);
+            assert!(l.abs() <= ceiling, "{l}");
+        }
+        assert_eq!(c.clamp_count(), 0);
     }
 
     #[test]
@@ -478,12 +619,25 @@ mod tests {
             assert!(l.abs() <= ceiling + 1e-5, "{l} > {ceiling}");
             assert!(r.abs() <= ceiling + 1e-5, "{r} > {ceiling}");
         }
+        assert_eq!(
+            c.clamp_count(),
+            0,
+            "the envelope, not the clamp, holds the ceiling"
+        );
     }
 
     /// At fs/4 with a 22.5-degree phase offset the sample peaks are 0.9239 but the continuous
-    /// waveform reaches 1.0. A sample-peak-only limiter would let this through a 0.949 ceiling.
+    /// waveform reaches 1.0 a quarter of a sample later; at 45 degrees the samples read 0.7071
+    /// and the peak sits halfway between them. A sample-peak-only limiter would let both through
+    /// a 0.949 ceiling.
     #[test]
     fn interpolated_peak_detector_sees_inter_sample_overshoot() {
+        for phase in [PI / 8.0, PI / 4.0] {
+            isp_case(phase);
+        }
+    }
+
+    fn isp_case(phase: f32) {
         let mut c = MasteringChain::new(48_000.0);
         engaged(
             &mut c,
@@ -494,7 +648,6 @@ mod tests {
             },
         );
         let ceiling = db_to_gain(-0.45);
-        let phase = PI / 8.0;
         let mut sample_peak = 0.0f32;
         let mut isp_peak = 0.0f32;
         let mut output_peak = 0.0f32;
@@ -509,11 +662,12 @@ mod tests {
         }
         assert!(sample_peak < 0.94, "sample peak {sample_peak}");
         assert!(
-            isp_peak > sample_peak + 0.04,
-            "ISP {isp_peak} vs {sample_peak}"
+            isp_peak > 0.97,
+            "ISP {isp_peak} vs sample peak {sample_peak}"
         );
         assert!(c.limiter_gain() < 0.999, "gain {}", c.limiter_gain());
         assert!(output_peak <= ceiling + 1e-5, "{output_peak} > {ceiling}");
+        assert_eq!(c.clamp_count(), 0);
     }
 
     #[test]
@@ -531,10 +685,45 @@ mod tests {
             c.process(2.0, 2.0);
         }
         assert!(c.limiter_gain() < 0.5);
-        for i in 0..48_000 {
+        // The slow stage releases with a 250 ms time constant.
+        for i in 0..96_000 {
             c.process(0.01 * (TAU * 440.0 * i as f32 / 48_000.0).sin(), 0.0);
         }
         assert!(c.limiter_gain() > 0.99, "gain {}", c.limiter_gain());
+    }
+
+    /// Harmonic distortion of a sine limited by 6 dB, measured over 1 s after 1 s of settling.
+    fn limited_sine_thd(freq: f32) -> f32 {
+        let mut c = MasteringChain::new(48_000.0);
+        c.set_always_limit(true);
+        let ceiling = db_to_gain(-1.0);
+        let n = 48_000usize;
+        let mut out = Vec::with_capacity(n);
+        for i in 0..2 * n {
+            let s = 2.0 * ceiling * (TAU * freq * i as f32 / 48_000.0).sin();
+            let (l, _) = c.process(s, s);
+            if i >= n {
+                out.push(l as f64);
+            }
+        }
+        assert_eq!(c.clamp_count(), 0);
+        let total = out.iter().map(|v| v * v).sum::<f64>() / n as f64;
+        let w = std::f64::consts::TAU * freq as f64 / 48_000.0;
+        let (re, im) = out.iter().enumerate().fold((0.0, 0.0), |(re, im), (i, v)| {
+            (re + v * (w * i as f64).cos(), im + v * (w * i as f64).sin())
+        });
+        let fund = 2.0 * (re * re + im * im) / (n * n) as f64;
+        ((total - fund).max(0.0) / fund).sqrt() as f32
+    }
+
+    /// The previous limiter (peak decay plus one 50 ms release) measured 0.56 % at 50 Hz and
+    /// 0.18 % at 100 Hz.
+    #[test]
+    fn bass_under_6_db_of_limiting_distorts_less_than_before() {
+        for (freq, before) in [(50.0, 0.0056), (100.0, 0.0018)] {
+            let thd = limited_sine_thd(freq);
+            assert!(thd < before * 0.5, "{freq} Hz: THD {:.3} %", 100.0 * thd);
+        }
     }
 
     #[test]
