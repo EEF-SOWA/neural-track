@@ -84,6 +84,23 @@ Built 2026-11-11, seen only in the headless render.
 - Skipped: rotary knobs. `ParamSlider` already resets on double-click and fine-tunes with shift,
   so a knob would only change the look.
 
+## Analyzer restyle and vectorscope (built 2026-11-12, Flux Pure Analyzer reference)
+
+- Look: near-black panes, thin grid, monospace readouts, green/yellow/red LED-segment level
+  meters (yellow above -6 dBFS, red above -1 dBFS) with a dB scale, square corners.
+- Spectrum: dBFS axis on the left, more frequency labels, and a peak-hold trace that falls at
+  6 dB/s (the live trace falls at 30 dB/s). It now analyses the mid signal, (L+R)/2, as before.
+- Vectorscope beside the spectrum: the newest 1024 output samples as dots (mid up, side
+  sideways, L/R on the diagonals), newest brightest; automatic display gain (drops at once,
+  rises 12 dB/s, at most +30 dB, shown as AGC); phase-correlation bar of the **output**
+  (smoothed 300 ms, held through silence) in green/yellow/red.
+- The IMAGER card no longer shows a correlation bar: it read the analyzer's **input**
+  correlation, which would disagree with the vectorscope.
+- The telemetry ring now holds L and R (`scope_push(l, r)`), filled only while the editor is open.
+- Tested: ring order for both channels, peak-hold fall rate, scope orientation, correlation of
+  mono (+1), inverted (-1) and silence (held), the display-gain behaviour, and that the layout
+  fits 900x700. Seen only in the headless render, not with real audio.
+
 ## Phase 5: state, presets and release (2–3 days)
 
 - Add a param versioning check: the new params from Phases 3–4 must load old sessions with defaults.

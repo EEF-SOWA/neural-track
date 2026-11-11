@@ -1,6 +1,7 @@
-//! GUI-side output spectrum: Hann-windowed FFT of the newest audio samples, averaged over 1/6
-//! octave onto a log-frequency grid, with instant attack and a slow fall. The audio thread only
-//! appends samples to `Telemetry`'s ring; all FFT work happens here, once per GUI frame.
+//! GUI-side output spectrum: Hann-windowed FFT of the newest audio samples (mid, (L+R)/2),
+//! averaged over 1/6 octave onto a log-frequency grid, with instant attack and a slow fall, plus
+//! a peak-hold trace that falls slower still. The audio thread only appends samples to
+//! `Telemetry`'s ring; all FFT work happens here, once per GUI frame.
 
 use crate::Telemetry;
 use std::f32::consts::TAU;
@@ -12,6 +13,7 @@ pub(crate) const FFT_N: usize = 2048;
 /// Display points, log-spaced from 20 Hz to 20 kHz (see `freq`).
 pub(crate) const POINTS: usize = 128;
 const FALL_DB_PER_S: f32 = 30.0;
+const PEAK_FALL_DB_PER_S: f32 = 6.0;
 const FLOOR_DB: f32 = -120.0;
 
 pub(crate) fn freq(i: usize) -> f32 {
@@ -22,11 +24,14 @@ pub(crate) struct Spectrum {
     window: Vec<f32>,
     twiddle: Vec<(f32, f32)>,
     samples: Vec<f32>,
+    right: Vec<f32>,
     re: Vec<f32>,
     im: Vec<f32>,
     power: Vec<f32>,
     /// Level at each `freq(i)` point in dBFS.
     pub(crate) db: [f32; POINTS],
+    /// Peak hold of `db`, falling at `PEAK_FALL_DB_PER_S`.
+    pub(crate) peak: [f32; POINTS],
 }
 
 impl Spectrum {
@@ -42,16 +47,21 @@ impl Spectrum {
                 })
                 .collect(),
             samples: vec![0.0; FFT_N],
+            right: vec![0.0; FFT_N],
             re: vec![0.0; FFT_N],
             im: vec![0.0; FFT_N],
             power: vec![0.0; FFT_N / 2 + 1],
             db: [FLOOR_DB; POINTS],
+            peak: [FLOOR_DB; POINTS],
         }
     }
 
     /// Pull the newest samples from the audio thread and refresh `db`; `dt` is the frame time (s).
     pub(crate) fn update(&mut self, t: &Telemetry, dt: f32) {
-        t.scope_read(&mut self.samples);
+        t.scope_read_stereo(&mut self.samples, &mut self.right);
+        for (m, r) in self.samples.iter_mut().zip(&self.right) {
+            *m = 0.5 * (*m + r);
+        }
         self.analyze(t.sample_rate.load(Ordering::Relaxed), dt);
     }
 
@@ -93,6 +103,7 @@ impl Spectrum {
             // Clamped so a non-finite value can never reach the painter.
             let db = (10.0 * p.max(1e-12).log10()).clamp(FLOOR_DB, 20.0);
             self.db[i] = db.max(self.db[i] - FALL_DB_PER_S * dt);
+            self.peak[i] = self.db[i].max(self.peak[i] - PEAK_FALL_DB_PER_S * dt);
         }
     }
 }
@@ -139,13 +150,14 @@ mod tests {
     #[test]
     fn ring_returns_the_newest_samples_oldest_first() {
         let t = Telemetry::default();
-        let mut out = [0.0; 8];
-        t.scope_read(&mut out); // fewer samples than requested: must not underflow
+        let (mut l, mut r) = ([0.0; 8], [0.0; 8]);
+        t.scope_read_stereo(&mut l, &mut r); // fewer samples than requested: must not underflow
         for i in 0..5000 {
-            t.scope_push(i as f32); // more than one ring, so the read wraps
+            t.scope_push(i as f32, -(i as f32)); // more than one ring, so the read wraps
         }
-        t.scope_read(&mut out);
-        assert_eq!(out, std::array::from_fn(|i| (4992 + i) as f32));
+        t.scope_read_stereo(&mut l, &mut r);
+        assert_eq!(l, std::array::from_fn(|i| (4992 + i) as f32));
+        assert_eq!(r, std::array::from_fn(|i| -((4992 + i) as f32)));
     }
 
     #[test]
@@ -153,7 +165,7 @@ mod tests {
         let t = Telemetry::default();
         let f = 64.0 * 48_000.0 / FFT_N as f32; // exactly bin 64
         for s in sine(f, FFT_N) {
-            t.scope_push(s);
+            t.scope_push(s, s);
         }
         let mut spec = Spectrum::new();
         spec.update(&t, 0.0);
@@ -170,7 +182,7 @@ mod tests {
         for f in [100.0, 440.0, 1000.0, 5000.0, 15_000.0] {
             let t = Telemetry::default();
             for s in sine(f, 5000) {
-                t.scope_push(s);
+                t.scope_push(s, s);
             }
             let mut spec = Spectrum::new();
             spec.update(&t, 0.0);
@@ -186,19 +198,25 @@ mod tests {
     fn level_falls_slowly_after_the_signal_stops() {
         let t = Telemetry::default();
         for s in sine(1000.0, FFT_N) {
-            t.scope_push(s);
+            t.scope_push(s, s);
         }
         let mut spec = Spectrum::new();
         spec.update(&t, 0.0);
-        let loud = spec.db.iter().cloned().fold(f32::MIN, f32::max);
+        let max = |v: &[f32]| v.iter().cloned().fold(f32::MIN, f32::max);
+        let loud = max(&spec.db);
         for _ in 0..FFT_N {
-            t.scope_push(0.0);
+            t.scope_push(0.0, 0.0);
         }
         spec.update(&t, 0.1);
-        let after = spec.db.iter().cloned().fold(f32::MIN, f32::max);
+        let after = max(&spec.db);
         assert!(
             (loud - after - FALL_DB_PER_S * 0.1).abs() < 0.01,
             "{loud} -> {after}"
+        );
+        let held = max(&spec.peak);
+        assert!(
+            (loud - held - PEAK_FALL_DB_PER_S * 0.1).abs() < 0.01,
+            "peak hold {loud} -> {held}"
         );
     }
 }

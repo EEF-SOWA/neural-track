@@ -1,4 +1,5 @@
 use crate::spectrum::{self, Spectrum};
+use crate::vectorscope::{self, Vectorscope};
 use crate::{lerp, NeuralMasterParams, Telemetry, HIST_LEN};
 use nih_plug::prelude::*;
 use nih_plug_egui::create_egui_editor;
@@ -9,18 +10,25 @@ use nih_plug_egui::widgets;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-const BG: Color32 = Color32::from_rgb(0x14, 0x17, 0x1c);
-const PANEL: Color32 = Color32::from_rgb(0x1d, 0x21, 0x28);
+// Analyzer look after Flux Pure Analyzer: near-black panes, thin grid, monospace readouts,
+// green/yellow/red level meters.
+const BG: Color32 = Color32::from_rgb(0x0b, 0x0d, 0x10);
+const PANEL: Color32 = Color32::from_rgb(0x15, 0x18, 0x1d);
 const TEXT: Color32 = Color32::from_rgb(0xdc, 0xe3, 0xee);
-const DIM: Color32 = Color32::from_rgb(0x7e, 0x89, 0x9c);
+const DIM: Color32 = Color32::from_rgb(0x74, 0x7e, 0x8e);
 const ACCENT: Color32 = Color32::from_rgb(0x3c, 0xc8, 0xd8);
 const AMBER: Color32 = Color32::from_rgb(0xe6, 0xb0, 0x66);
-const EDGE: Color32 = Color32::from_rgb(0x2b, 0x33, 0x42);
+const EDGE: Color32 = Color32::from_rgb(0x24, 0x29, 0x31);
+const SPEC: Color32 = Color32::from_rgb(0x6b, 0x8c, 0xff);
+const GREEN: Color32 = Color32::from_rgb(0x3d, 0xd6, 0x8c);
+const YELLOW: Color32 = Color32::from_rgb(0xf2, 0xc9, 0x4c);
+const RED: Color32 = Color32::from_rgb(0xeb, 0x57, 0x57);
 
 const RAIL_W: f32 = 150.0;
 const METER_H: f32 = 240.0;
 const MODULE_H: f32 = 124.0;
 const HIST_H: f32 = 60.0;
+const ANALYZER_H: f32 = 190.0;
 
 fn load(field: &AtomicF32) -> f32 {
     field.load(Ordering::Relaxed)
@@ -32,11 +40,13 @@ pub(crate) fn create(
 ) -> Option<Box<dyn Editor>> {
     create_egui_editor(
         params.editor_state.clone(),
-        Spectrum::new(),
+        (Spectrum::new(), Vectorscope::new()),
         |ctx, _| style(ctx),
-        move |ctx, setter, spectrum| {
-            spectrum.update(&telemetry, ctx.input(|i| i.stable_dt));
-            frame(ctx, &params, &telemetry, setter, spectrum);
+        move |ctx, setter, (spectrum, scope)| {
+            let dt = ctx.input(|i| i.stable_dt);
+            spectrum.update(&telemetry, dt);
+            scope.update(&telemetry, dt);
+            frame(ctx, &params, &telemetry, setter, spectrum, scope);
         },
     )
 }
@@ -58,11 +68,12 @@ fn frame(
     t: &Telemetry,
     setter: &ParamSetter<'_>,
     spec: &Spectrum,
+    scope: &Vectorscope,
 ) -> Rect {
     egui::CentralPanel::default()
         .frame(egui::Frame::default().fill(BG).inner_margin(12.0))
         .show(ctx, |ui| {
-            draw(ui, p, t, setter, spec);
+            draw(ui, p, t, setter, spec, scope);
             // The panel stretches min_rect over the whole window, so the cursor is the real bottom.
             Rect::from_min_max(
                 ui.min_rect().min,
@@ -90,7 +101,7 @@ fn panel_with<R>(ui: &mut Ui, head: impl FnOnce(&mut Ui), add: impl FnOnce(&mut 
     egui::Frame::default()
         .fill(PANEL)
         .stroke(Stroke::new(1.0_f32, EDGE))
-        .corner_radius(4.0_f32)
+        .corner_radius(2.0_f32)
         .inner_margin(10.0)
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
@@ -137,9 +148,10 @@ fn fill_between(points: &[egui::Pos2], base_y: f32, color: Color32) -> egui::Sha
     egui::Shape::mesh(mesh)
 }
 
+/// A label over a monospace readout.
 fn metric(ui: &mut Ui, label: &str, value: String, color: Color32) {
     ui.label(small(label, DIM));
-    ui.colored_label(color, value);
+    ui.label(RichText::new(value).monospace().size(13.0).color(color));
 }
 
 fn pill(ui: &mut Ui, label: &str, param: &BoolParam, setter: &ParamSetter<'_>) {
@@ -202,9 +214,10 @@ fn eq_display(
     // Fixed dBFS window for the spectrum; its own scale, unrelated to the EQ dB axis.
     const SPEC_FLOOR_DB: f32 = -90.0;
     const SPEC_CEIL_DB: f32 = -10.0;
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 190.0), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), ANALYZER_H), Sense::hover());
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 4.0_f32, PANEL);
+    painter.rect_filled(rect, 2.0_f32, BG);
+    painter.rect_stroke(rect, 2.0_f32, Stroke::new(1.0_f32, EDGE), egui::StrokeKind::Inside);
 
     let x = |f: f32| rect.left() + (f / 20.0).ln() / 1000f32.ln() * rect.width();
     let y = |db: f32| rect.center().y - db / DB_RANGE * rect.height() * 0.5;
@@ -215,15 +228,27 @@ fn eq_display(
         let frac = (db - SPEC_FLOOR_DB) / (SPEC_CEIL_DB - SPEC_FLOOR_DB);
         rect.bottom() - frac.clamp(0.0, 1.0) * rect.height()
     };
-    let spec_pts: Vec<egui::Pos2> = (0..spectrum::POINTS)
-        .map(|i| pos2(x(spectrum::freq(i)), sy(spec.db[i])))
-        .collect();
-    painter.add(fill_between(
-        &spec_pts,
-        rect.bottom(),
-        DIM.gamma_multiply(0.25),
+    let trace = |db: &[f32; spectrum::POINTS]| -> Vec<egui::Pos2> {
+        (0..spectrum::POINTS)
+            .map(|i| pos2(x(spectrum::freq(i)), sy(db[i])))
+            .collect()
+    };
+    let spec_pts = trace(&spec.db);
+    painter.add(fill_between(&spec_pts, rect.bottom(), SPEC.gamma_multiply(0.18)));
+    painter.add(egui::Shape::line(spec_pts, Stroke::new(1.0_f32, SPEC)));
+    painter.add(egui::Shape::line(
+        trace(&spec.peak),
+        Stroke::new(1.0_f32, TEXT.gamma_multiply(0.45)),
     ));
-    painter.add(egui::Shape::line(spec_pts, Stroke::new(1.0_f32, DIM)));
+    for db in [-40.0, -60.0, -80.0_f32] {
+        painter.text(
+            pos2(rect.left() + 4.0, sy(db) - 1.0),
+            Align2::LEFT_BOTTOM,
+            format!("{db:.0}"),
+            FontId::monospace(9.0),
+            SPEC.gamma_multiply(0.7),
+        );
+    }
 
     // Tonal balance: measured band energy behind the curve.
     let bands = [
@@ -235,7 +260,7 @@ fn eq_display(
         let v = load(field).clamp(0.0, 1.0);
         let top = rect.bottom() - v * rect.height() * 0.3;
         let bar = Rect::from_min_max(pos2(x(f0) + 1.0, top), pos2(x(f1) - 1.0, rect.bottom()));
-        painter.rect_filled(bar, 0.0_f32, ACCENT.gamma_multiply(0.10));
+        painter.rect_filled(bar, 0.0_f32, ACCENT.gamma_multiply(0.07));
         painter.text(
             pos2(bar.center().x, rect.bottom() - 4.0),
             Align2::CENTER_BOTTOM,
@@ -251,7 +276,7 @@ fn eq_display(
             Stroke::new(1.0_f32, EDGE),
         );
     }
-    for (f, label) in [(100.0, "100"), (1000.0, "1k"), (10_000.0, "10k")] {
+    for (f, label) in [(50.0, "50"), (100.0, "100"), (200.0, "200"), (500.0, "500"), (1000.0, "1k"), (2000.0, "2k"), (5000.0, "5k"), (10_000.0, "10k")] {
         painter.text(
             pos2(x(f) + 3.0, rect.top() + 3.0),
             Align2::LEFT_TOP,
@@ -271,7 +296,7 @@ fn eq_display(
             Align2::RIGHT_BOTTOM,
             format!("{db:+.0}"),
             font.clone(),
-            DIM,
+            ACCENT.gamma_multiply(0.7),
         );
     }
 
@@ -347,7 +372,7 @@ fn eq_display(
         );
     }
     let legend = painter.text(
-        pos2(rect.left() + 8.0, rect.top() + 16.0),
+        pos2(rect.left() + 30.0, rect.top() + 16.0),
         Align2::LEFT_TOP,
         "APPLIED EQ",
         font.clone(),
@@ -363,7 +388,7 @@ fn eq_display(
     let delta = |f: f32| eq_db(f, ai[0], ai[1], ai[2]) - eq_db(f, manual[0], manual[1], manual[2]);
     ui.label(small(
         format!(
-            "AI - MANUAL  100 Hz {:+.1}   1 kHz {:+.1}   10 kHz {:+.1} dB      OUTPUT SPECTRUM {SPEC_FLOOR_DB:.0}..{SPEC_CEIL_DB:.0} dBFS      BARS: INPUT BALANCE",
+            "AI - MANUAL  100 Hz {:+.1}   1 kHz {:+.1}   10 kHz {:+.1} dB    SPECTRUM dBFS (LEFT), EQ dB (RIGHT)",
             delta(100.0),
             delta(1000.0),
             delta(10_000.0)
@@ -397,15 +422,41 @@ fn vmeter(ui: &mut Ui, label: &str, frac: f32, value: String, color: Color32, fr
         let (rect, _) = ui.allocate_exact_size(vec2(36.0, METER_H), Sense::hover());
         let bar = Rect::from_min_size(rect.min, vec2(14.0, METER_H));
         let painter = ui.painter_at(rect);
-        painter.rect_filled(bar, 2.0_f32, BG);
+        painter.rect_filled(bar, 1.0_f32, BG);
         let h = bar.height() * frac.clamp(0.0, 1.0);
-        let fill = if from_top {
-            Rect::from_min_max(bar.min, pos2(bar.right(), bar.top() + h))
+        if from_top {
+            let fill = Rect::from_min_max(bar.min, pos2(bar.right(), bar.top() + h));
+            painter.rect_filled(fill, 0.0_f32, color);
         } else {
-            Rect::from_min_max(pos2(bar.left(), bar.bottom() - h), bar.max)
-        };
-        painter.rect_filled(fill, 2.0_f32, color);
-        ui.label(small(value, TEXT));
+            // Level meter: green, yellow above -6 dBFS, red above -1 dBFS (60 dB scale).
+            for (lo, hi, c) in [(0.0, 54.0 / 60.0, GREEN), (54.0 / 60.0, 59.0 / 60.0, YELLOW), (59.0 / 60.0, 1.0, RED)] {
+                let top = frac.clamp(lo, hi);
+                if top > lo {
+                    let y0 = bar.bottom() - bar.height() * lo;
+                    let y1 = bar.bottom() - bar.height() * top;
+                    painter.rect_filled(Rect::from_x_y_ranges(bar.x_range(), y1..=y0), 0.0_f32, c);
+                }
+            }
+        }
+        // LED segments, one per 3 dB.
+        for k in 1..20 {
+            let y = bar.bottom() - bar.height() * k as f32 / 20.0;
+            painter.line_segment([pos2(bar.left(), y), pos2(bar.right(), y)], Stroke::new(1.0_f32, BG));
+        }
+        // Scale on the right of the bar, every 12 dB.
+        if !from_top {
+            for k in 1..5 {
+                let y = bar.top() + bar.height() * k as f32 / 5.0;
+                painter.text(
+                    pos2(bar.right() + 3.0, y),
+                    Align2::LEFT_CENTER,
+                    format!("{}", -12 * k),
+                    FontId::monospace(8.0),
+                    DIM,
+                );
+            }
+        }
+        ui.label(RichText::new(value).monospace().size(10.0).color(TEXT));
     });
 }
 
@@ -490,22 +541,8 @@ fn rail(ui: &mut Ui, p: &NeuralMasterParams, t: &Telemetry) {
     panel(ui, "I/O", |ui| {
         ui.set_width(RAIL_W - 22.0);
         ui.horizontal_top(|ui| {
-            vmeter(
-                ui,
-                "IN",
-                peak_frac(in_db),
-                format!("{in_db:.1}"),
-                ACCENT,
-                false,
-            );
-            vmeter(
-                ui,
-                "OUT",
-                peak_frac(out_db),
-                format!("{out_db:.1}"),
-                if over { AMBER } else { ACCENT },
-                false,
-            );
+            vmeter(ui, "IN", peak_frac(in_db), format!("{in_db:.1}"), GREEN, false);
+            vmeter(ui, "OUT", peak_frac(out_db), format!("{out_db:.1}"), GREEN, false);
             vmeter(ui, "GR", -gr_db / 12.0, format!("{gr_db:.1}"), AMBER, true);
         });
         ui.add_space(6.0);
@@ -554,22 +591,84 @@ fn rail(ui: &mut Ui, p: &NeuralMasterParams, t: &Telemetry) {
             ui,
             "TRUE PEAK**",
             format!("{tp_db:.1} dBTP"),
-            if over { AMBER } else { TEXT },
+            if over { RED } else { TEXT },
         );
         metric(ui, "CREST", format!("{:.1} dB", load(&t.crest)), TEXT);
     });
 }
 
-fn correlation_bar(ui: &mut Ui, corr: f32) {
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 8.0), Sense::hover());
+/// Goniometer of the output with its phase-correlation bar, the same height as the analyzer.
+fn vectorscope_display(ui: &mut Ui, scope: &Vectorscope) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ANALYZER_H, ANALYZER_H), Sense::hover());
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 2.0_f32, BG);
-    let x = rect.center().x + corr.clamp(-1.0, 1.0) * rect.width() * 0.5;
-    let fill = Rect::from_x_y_ranges(
-        rect.center().x.min(x)..=rect.center().x.max(x),
-        rect.y_range(),
+    painter.rect_stroke(rect, 2.0_f32, Stroke::new(1.0_f32, EDGE), egui::StrokeKind::Inside);
+    let font = FontId::monospace(9.0);
+
+    // Upper half-disc plus the lower half for out-of-phase content: centre above the bar.
+    let bar_h = 30.0;
+    let plot = Rect::from_min_max(rect.min, pos2(rect.right(), rect.bottom() - bar_h));
+    let radius = plot.width().min(plot.height()) * 0.5 - 16.0;
+    let c = plot.center();
+    let at = |x: f32, y: f32| pos2(c.x + x * radius, c.y - y * radius);
+    let grid = Stroke::new(1.0_f32, EDGE);
+    painter.circle_stroke(c, radius, grid);
+    painter.circle_stroke(c, radius * 0.5, grid);
+    let d = std::f32::consts::FRAC_1_SQRT_2;
+    for (x, y) in [(0.0, 1.0), (1.0, 0.0), (d, d), (-d, d)] {
+        painter.line_segment([at(-x, -y), at(x, y)], grid);
+    }
+    for (x, y, label) in [(0.0, 1.0, "M"), (-d, d, "L"), (d, d, "R"), (-1.0, 0.0, "+S"), (1.0, 0.0, "-S")] {
+        painter.text(at(x * 1.08, y * 1.08), Align2::CENTER_CENTER, label, font.clone(), DIM);
+    }
+
+    // Dots, newest brightest. shortcut: no persistence buffer, older frames are simply gone;
+    // add a fading texture if the trace looks too thin on sparse material.
+    let mut mesh = egui::Mesh::default();
+    let n = scope.l.len();
+    for (i, (&l, &r)) in scope.l.iter().zip(&scope.r).enumerate() {
+        let (x, y) = vectorscope::point(l, r);
+        let p = at((x * scope.gain).clamp(-1.0, 1.0), (y * scope.gain).clamp(-1.0, 1.0));
+        let alpha = 0.25 + 0.75 * i as f32 / n as f32;
+        mesh.add_colored_rect(Rect::from_center_size(p, vec2(1.5, 1.5)), GREEN.gamma_multiply(alpha));
+    }
+    painter.add(egui::Shape::mesh(mesh));
+    painter.text(
+        pos2(rect.left() + 5.0, rect.top() + 4.0),
+        Align2::LEFT_TOP,
+        "VECTORSCOPE",
+        FontId::proportional(10.0),
+        DIM,
     );
-    painter.rect_filled(fill, 0.0_f32, if corr < 0.0 { AMBER } else { ACCENT });
+    painter.text(
+        pos2(rect.right() - 5.0, rect.top() + 4.0),
+        Align2::RIGHT_TOP,
+        format!("AGC {:+.0} dB", 20.0 * scope.gain.log10()),
+        font.clone(),
+        DIM,
+    );
+
+    // Correlation: -1 (out of phase) .. +1 (mono).
+    let corr = scope.correlation.clamp(-1.0, 1.0);
+    let track = Rect::from_min_max(
+        pos2(rect.left() + 22.0, rect.bottom() - 24.0),
+        pos2(rect.right() - 22.0, rect.bottom() - 18.0),
+    );
+    painter.rect_filled(track, 1.0_f32, PANEL);
+    let cx = track.center().x;
+    let x = cx + corr * track.width() * 0.5;
+    let color = if corr < 0.0 { RED } else if corr < 0.3 { YELLOW } else { GREEN };
+    painter.rect_filled(Rect::from_x_y_ranges(cx.min(x)..=cx.max(x), track.y_range()), 0.0_f32, color);
+    painter.line_segment([pos2(cx, track.top() - 2.0), pos2(cx, track.bottom() + 2.0)], Stroke::new(1.0_f32, DIM));
+    painter.text(pos2(track.left() - 4.0, track.center().y), Align2::RIGHT_CENTER, "-1", font.clone(), DIM);
+    painter.text(pos2(track.right() + 4.0, track.center().y), Align2::LEFT_CENTER, "+1", font.clone(), DIM);
+    painter.text(
+        pos2(cx, rect.bottom() - 2.0),
+        Align2::CENTER_BOTTOM,
+        format!("CORRELATION {corr:+.2}"),
+        font,
+        color,
+    );
 }
 
 fn draw(
@@ -578,6 +677,7 @@ fn draw(
     t: &Telemetry,
     setter: &ParamSetter<'_>,
     spec: &Spectrum,
+    scope: &Vectorscope,
 ) {
     ui.horizontal(|ui| {
         ui.label(RichText::new("NEURAL MASTER").size(18.0).strong());
@@ -595,7 +695,14 @@ fn draw(
         let main_w = ui.available_width() - RAIL_W - ui.spacing().item_spacing.x;
         ui.vertical(|ui| {
             ui.set_width(main_w);
-            eq_display(ui, p, t, setter, spec);
+            ui.horizontal_top(|ui| {
+                let eq_w = ui.available_width() - ANALYZER_H - ui.spacing().item_spacing.x;
+                ui.vertical(|ui| {
+                    ui.set_width(eq_w);
+                    eq_display(ui, p, t, setter, spec);
+                });
+                vectorscope_display(ui, scope);
+            });
             ui.add_space(2.0);
 
             panel(ui, "MASTER ASSISTANT (REFRESHED EVERY 200 ms)", |ui| {
@@ -678,15 +785,13 @@ fn draw(
                 module(
                     &mut cols[2],
                     "IMAGER",
-                    "Stereo width: 0 is mono, 1 leaves the image alone, 2 doubles the side signal.",
+                    "Stereo width: 0 is mono, 1 leaves the image alone, 2 doubles the side signal. \
+                     The vectorscope shows the result.",
                     &p.bypass_img,
                     setter,
                     |ui| {
                     ui.set_min_height(MODULE_H);
                     slider(ui, "WIDTH", &p.width, setter);
-                    let corr = load(&t.correlation);
-                    ui.label(small(format!("CORRELATION {corr:+.2}"), DIM));
-                    correlation_bar(ui, corr);
                     },
                 );
                 module(
@@ -778,7 +883,10 @@ mod tests {
                 }
             }
             let bass = 0.18 * (TAU * 55.0 * i as f32 / 48_000.0).sin();
-            t.scope_push(rows.iter().sum::<f32>() * 0.06 + bass);
+            let air = 0.05 * (TAU * 3_100.0 * i as f32 / 48_000.0).sin();
+            let mid = rows.iter().sum::<f32>() * 0.06 + bass;
+            // Mostly mono with some side content, like a typical master.
+            t.scope_push(mid + air + rows[0] * 0.03, mid - air - rows[0] * 0.03);
         }
         for i in 0..150 {
             let dry = -19.0 + 2.5 * (i as f32 / 11.0).sin();
@@ -810,7 +918,7 @@ mod tests {
     }
 
     /// Runs the real frame code (twice: the first pass only lays out) and returns its content rect.
-    fn content_rect(p: &NeuralMasterParams, t: &Telemetry, spec: &Spectrum) -> Rect {
+    fn content_rect(p: &NeuralMasterParams, t: &Telemetry, spec: &Spectrum, scope: &Vectorscope) -> Rect {
         let (w, h) = p.editor_state.size();
         let ctx = egui::Context::default();
         style(&ctx);
@@ -825,7 +933,7 @@ mod tests {
                 )),
                 ..Default::default()
             };
-            let _ = ctx.run(input, |ctx| content = frame(ctx, p, t, &setter, spec));
+            let _ = ctx.run(input, |ctx| content = frame(ctx, p, t, &setter, spec, scope));
         }
         content
     }
@@ -843,7 +951,7 @@ mod tests {
     fn layout_fits_the_window() {
         let p = NeuralMasterParams::default();
         let (w, h) = p.editor_state.size();
-        let content = content_rect(&p, &demo_telemetry(), &Spectrum::new());
+        let content = content_rect(&p, &demo_telemetry(), &Spectrum::new(), &Vectorscope::new());
         // 12 px frame margin on every side.
         assert!(
             content.right() <= w as f32 - 12.0 + 0.5 && content.bottom() <= h as f32 - 12.0 + 0.5,
@@ -853,10 +961,11 @@ mod tests {
 
     #[test]
     fn dragging_an_eq_node_sets_one_gesture_on_that_band() {
-        let (p, t, spec) = (
+        let (p, t, spec, scope) = (
             NeuralMasterParams::default(),
             demo_telemetry(),
             Spectrum::new(),
+            Vectorscope::new(),
         );
         let (w, h) = p.editor_state.size();
         let ctx = egui::Context::default();
@@ -871,7 +980,7 @@ mod tests {
                 ..Default::default()
             };
             let _ = ctx.run(input, |ctx| {
-                frame(ctx, &p, &t, &setter, &spec);
+                frame(ctx, &p, &t, &setter, &spec, &scope);
             });
         };
         step(vec![]);
@@ -903,7 +1012,7 @@ mod tests {
             log.iter().all(|c| c.1 == low),
             "only the low band may change"
         );
-        // 40 px above 0 dB on a 190 px display with +-15 dB: 6.3 dB on a -12..12 range.
+        // 40 px above 0 dB on a 190 px (ANALYZER_H) display with +-15 dB: 6.3 dB on a -12..12 range.
         let last = log.iter().rev().find(|c| c.0 == "set").unwrap().2;
         assert!(
             (last - (40.0 / 95.0 * 15.0 + 12.0) / 24.0).abs() < 0.01,

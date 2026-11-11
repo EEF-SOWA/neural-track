@@ -17,10 +17,12 @@ use std::sync::Arc;
 
 mod editor;
 mod spectrum;
+mod vectorscope;
 
 const ANALYSIS_INTERVAL_MS: f32 = 200.0;
 const BYPASS_FADE_MS: f32 = 10.0;
-/// Samples kept for the GUI spectrum (power of two). The GUI reads the newest 2048 of them.
+/// Stereo samples kept for the GUI spectrum and vectorscope (power of two). The GUI reads the
+/// newest 2048 of them.
 const SCOPE_LEN: usize = 4096;
 /// Loudness history points, one per analysis interval: 150 x 200 ms = 30 s.
 const HIST_LEN: usize = 150;
@@ -91,8 +93,9 @@ pub struct Telemetry {
     pub target_unreachable: AtomicF32,
     /// -1 while following the music, 0..1 while learning, 1 once held.
     pub learn_progress: AtomicF32,
-    /// Post-chain mono samples for the GUI spectrum. One writer: the audio thread.
-    scope: [AtomicF32; SCOPE_LEN],
+    /// Post-chain stereo samples for the GUI spectrum and vectorscope. One writer: the audio thread.
+    scope_l: [AtomicF32; SCOPE_LEN],
+    scope_r: [AtomicF32; SCOPE_LEN],
     scope_pos: AtomicUsize,
     /// Short-term loudness history of the dry input and of the processed signal.
     hist_in: [AtomicF32; HIST_LEN],
@@ -122,7 +125,8 @@ impl Default for Telemetry {
             ai_output: AtomicF32::new(0.0),
             ai_active: AtomicF32::new(0.0),
             sample_rate: AtomicF32::new(48_000.0),
-            scope: std::array::from_fn(|_| AtomicF32::new(0.0)),
+            scope_l: std::array::from_fn(|_| AtomicF32::new(0.0)),
+            scope_r: std::array::from_fn(|_| AtomicF32::new(0.0)),
             scope_pos: AtomicUsize::new(0),
             st_in: AtomicF32::new(-70.0),
             st_out: AtomicF32::new(-70.0),
@@ -149,20 +153,23 @@ impl Telemetry {
 
     /// Audio thread only. The position is published per sample, so a host block of any size
     /// cannot overwrite the window the GUI is reading (it reads 2048 of the 4096 kept).
-    fn scope_push(&self, v: f32) {
+    fn scope_push(&self, l: f32, r: f32) {
         let pos = self.scope_pos.load(Ordering::Relaxed);
-        self.scope[pos & (SCOPE_LEN - 1)].store(v, Ordering::Relaxed);
+        self.scope_l[pos & (SCOPE_LEN - 1)].store(l, Ordering::Relaxed);
+        self.scope_r[pos & (SCOPE_LEN - 1)].store(r, Ordering::Relaxed);
         self.scope_pos.store(pos.wrapping_add(1), Ordering::Release);
     }
 
-    /// GUI thread: the newest `out.len()` samples, oldest first.
-    fn scope_read(&self, out: &mut [f32]) {
+    /// GUI thread: the newest `l.len()` stereo samples, oldest first. `r` must be as long.
+    fn scope_read_stereo(&self, l: &mut [f32], r: &mut [f32]) {
         let start = self
             .scope_pos
             .load(Ordering::Acquire)
-            .wrapping_sub(out.len());
-        for (i, o) in out.iter_mut().enumerate() {
-            *o = self.scope[start.wrapping_add(i) & (SCOPE_LEN - 1)].load(Ordering::Relaxed);
+            .wrapping_sub(l.len());
+        for (i, (ol, or)) in l.iter_mut().zip(r.iter_mut()).enumerate() {
+            let k = start.wrapping_add(i) & (SCOPE_LEN - 1);
+            *ol = self.scope_l[k].load(Ordering::Relaxed);
+            *or = self.scope_r[k].load(Ordering::Relaxed);
         }
     }
 
@@ -563,7 +570,7 @@ impl Plugin for NeuralMaster {
             right[i] = r * gain_dry * (1.0 - mix) + wet_r * gain_wet * mix;
             self.peak_out = self.peak_out.max(left[i].abs().max(right[i].abs()));
             if editor_open {
-                self.telemetry.scope_push((left[i] + right[i]) * 0.5);
+                self.telemetry.scope_push(left[i], right[i]);
             }
         }
 
