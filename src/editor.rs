@@ -486,10 +486,27 @@ fn scale_mark(painter: &egui::Painter, bar: Rect, y: f32, text: String) {
     );
 }
 
-/// Peak level on a 60 dB scale: 1.5 dB segments (the top one lights partially, so the bar moves
-/// smoothly), unlit segments stay faintly visible, and a peak-hold marker whose value is the readout.
+/// Vertical colour-graded strip from `from_db` up to `to_db` on the 60 dB scale.
+fn level_strip(bar: Rect, y: impl Fn(f32) -> f32, to_db: f32, alpha: f32) -> egui::Shape {
+    let mut mesh = egui::Mesh::default();
+    let stops = [-60.0, -12.0, -7.5, -3.0, -1.5, 0.0_f32];
+    let top = to_db.clamp(-60.0, 0.0);
+    for db in stops.into_iter().filter(|d| *d < top).chain([top]) {
+        let color = level_color(db).gamma_multiply(alpha);
+        mesh.colored_vertex(pos2(bar.left(), y(db)), color);
+        mesh.colored_vertex(pos2(bar.right(), y(db)), color);
+    }
+    for i in 0..(mesh.vertices.len() as u32 / 2).saturating_sub(1) {
+        let a = 2 * i;
+        mesh.add_triangle(a, a + 1, a + 2);
+        mesh.add_triangle(a + 1, a + 3, a + 2);
+    }
+    egui::Shape::mesh(mesh)
+}
+
+/// Peak level on a 60 dB scale: a continuous colour-graded bar over a faint copy of the full
+/// scale, and a peak-hold marker whose value is the readout.
 fn level_meter(ui: &mut Ui, label: &str, db: f32, hold: f32) {
-    const SEG_DB: f32 = 1.5;
     let value = if hold > meters::FLOOR_DB {
         format!("{hold:.1}")
     } else {
@@ -498,13 +515,8 @@ fn level_meter(ui: &mut Ui, label: &str, db: f32, hold: f32) {
     let value_color = if hold > -0.5 { RED } else { TEXT };
     meter_column(ui, label, value, value_color, |painter, bar| {
         let y = |db: f32| bar.bottom() - bar.height() * ((db + 60.0) / 60.0).clamp(0.0, 1.0);
-        for k in 0..40 {
-            let lo = -60.0 + SEG_DB * k as f32;
-            let lit = ((db - lo) / SEG_DB).clamp(0.0, 1.0);
-            let seg = Rect::from_x_y_ranges(bar.x_range(), y(lo + SEG_DB) + 1.0..=y(lo));
-            let color = level_color(lo + SEG_DB).gamma_multiply(0.13 + 0.87 * lit);
-            painter.rect_filled(seg, 0.0_f32, color);
-        }
+        painter.add(level_strip(bar, y, 0.0, 0.12));
+        painter.add(level_strip(bar, y, db, 1.0));
         if hold > meters::FLOOR_DB {
             painter.line_segment(
                 [pos2(bar.left(), y(hold)), pos2(bar.right(), y(hold))],
@@ -517,17 +529,13 @@ fn level_meter(ui: &mut Ui, label: &str, db: f32, hold: f32) {
     });
 }
 
-/// Limiter gain reduction, 0..12 dB from the top, in 0.5 dB segments.
+/// Limiter gain reduction, 0..12 dB from the top.
 fn gr_meter(ui: &mut Ui, gr_db: f32) {
-    const SEG_DB: f32 = 0.5;
     meter_column(ui, "GR", format!("{gr_db:.1}"), TEXT, |painter, bar| {
         let y = |d: f32| bar.top() + bar.height() * (d / 12.0).clamp(0.0, 1.0);
-        for k in 0..24 {
-            let lo = SEG_DB * k as f32;
-            let lit = ((-gr_db - lo) / SEG_DB).clamp(0.0, 1.0);
-            let seg = Rect::from_x_y_ranges(bar.x_range(), y(lo)..=y(lo + SEG_DB) - 1.0);
-            painter.rect_filled(seg, 0.0_f32, AMBER.gamma_multiply(0.13 + 0.87 * lit));
-        }
+        painter.rect_filled(bar, 0.0_f32, AMBER.gamma_multiply(0.10));
+        let lit = Rect::from_x_y_ranges(bar.x_range(), bar.top()..=y(-gr_db));
+        painter.rect_filled(lit, 0.0_f32, AMBER);
         for mark in [3.0, 6.0, 9.0_f32] {
             scale_mark(painter, bar, y(mark), format!("{mark:.0}"));
         }
@@ -692,14 +700,17 @@ fn vectorscope_display(ui: &mut Ui, scope: &Vectorscope) {
         painter.text(at(x * 1.08, y * 1.08), Align2::CENTER_CENTER, label, font.clone(), DIM);
     }
 
-    // Dots, newest brightest. shortcut: no persistence buffer, older frames are simply gone;
-    // add a fading texture if the trace looks too thin on sparse material.
+    // Dots with a soft halo, fading with age: the 43 ms window overlaps from frame to frame, so
+    // the trace glows out instead of blinking. shortcut: no persistence texture; add one if a
+    // longer afterglow is wanted.
     let mut mesh = egui::Mesh::default();
     let n = scope.l.len();
     for (i, (&l, &r)) in scope.l.iter().zip(&scope.r).enumerate() {
         let (x, y) = vectorscope::point(l, r);
         let p = at((x * scope.gain).clamp(-1.0, 1.0), (y * scope.gain).clamp(-1.0, 1.0));
-        let alpha = 0.25 + 0.75 * i as f32 / n as f32;
+        let age = i as f32 / n as f32;
+        let alpha = 0.04 + 0.7 * age * age;
+        mesh.add_colored_rect(Rect::from_center_size(p, vec2(4.0, 4.0)), GREEN.gamma_multiply(alpha * 0.2));
         mesh.add_colored_rect(Rect::from_center_size(p, vec2(1.5, 1.5)), GREEN.gamma_multiply(alpha));
     }
     painter.add(egui::Shape::mesh(mesh));

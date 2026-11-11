@@ -113,6 +113,19 @@ Built 2026-11-11, seen only in the headless render.
   GR uses 0.5 dB segments and recovers at 12 dB/s on screen.
 - Tested: the meter ballistics and the layout fit. Seen only in the headless render.
 
+## Smoother motion (built 2026-11-12)
+
+- Spectrum: four [1 2 1]/4 passes along the frequency grid and a 40 ms rise (was instant), so
+  single noisy frames no longer flicker. The fall rates are unchanged. Narrow peaks read a
+  little lower and wider than before.
+- Vectorscope: 2048 samples (43 ms) with a soft halo, fading with the square of age, so the
+  trace glows out across frames; the display gain now drops with a 50 ms time constant instead
+  of at once.
+- Meters: continuous colour-graded bars (no segments) that rise with a 30 ms time constant; the
+  hold marker and the readout still take the true peak at once. GR rises the same way.
+- Tested: updated ballistics and gain tests; layout fit. Seen only in the headless render, as a
+  still frame, so the motion itself is unseen.
+
 ## Phase 5: state, presets and release (2–3 days)
 
 - Add a param versioning check: the new params from Phases 3–4 must load old sessions with defaults.

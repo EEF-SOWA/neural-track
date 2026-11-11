@@ -3,12 +3,14 @@
 
 use crate::Telemetry;
 
-/// Samples drawn per frame: about 21 ms at 48 kHz, longer than one 60 fps frame, so no gaps.
-pub(crate) const N: usize = 1024;
+/// Samples drawn per frame: about 43 ms at 48 kHz, so each sample stays for two or three 60 fps
+/// frames and fades with age (the afterglow).
+pub(crate) const N: usize = 2048;
 /// The display gain never boosts quiet material by more than this (30 dB).
 const MAX_GAIN: f32 = 31.6;
-/// The display gain rises by at most 12 dB per second, and drops instantly.
+/// The display gain rises by at most 12 dB per second and drops with a 50 ms time constant.
 const RISE_DOUBLINGS_PER_S: f32 = 2.0;
+const DROP_TAU: f32 = 0.05;
 /// Correlation smoothing time constant (s).
 const CORR_TAU: f32 = 0.3;
 
@@ -51,7 +53,11 @@ impl Vectorscope {
             (lr, ll, rr) = (lr + l * r, ll + l * l, rr + r * r);
         }
         let target = if peak > 1e-6 { (0.9 / peak).clamp(1.0, MAX_GAIN) } else { MAX_GAIN };
-        self.gain = target.min(self.gain * 2f32.powf(RISE_DOUBLINGS_PER_S * dt));
+        self.gain = if target < self.gain {
+            self.gain + (1.0 - (-dt / DROP_TAU).exp()) * (target - self.gain)
+        } else {
+            target.min(self.gain * 2f32.powf(RISE_DOUBLINGS_PER_S * dt))
+        };
 
         // Silence (below about -100 dBFS RMS) keeps the last reading instead of jumping to 0.
         let energy = (ll * rr).sqrt();
@@ -105,12 +111,14 @@ mod tests {
     }
 
     #[test]
-    fn gain_fills_the_scope_drops_at_once_and_rises_slowly() {
+    fn gain_fills_the_scope_drops_fast_and_rises_slowly() {
         let mut s = Vectorscope::new();
         feed(&mut s, 40, |i| (0.1 * sine(i), 0.1 * sine(i)));
         assert!((s.gain - 9.0).abs() < 0.1, "quiet mono fills 90 %: {}", s.gain);
         feed(&mut s, 1, |i| (0.9 * sine(i), 0.9 * sine(i)));
-        assert!((s.gain - 1.0).abs() < 0.01, "a loud frame drops it at once: {}", s.gain);
+        assert!(s.gain > 1.5 && s.gain < 3.0, "one 100 ms frame gets most of the way: {}", s.gain);
+        feed(&mut s, 10, |i| (0.9 * sine(i), 0.9 * sine(i)));
+        assert!((s.gain - 1.0).abs() < 0.01, "loud material settles at 1: {}", s.gain);
         feed(&mut s, 1, |i| (0.1 * sine(i), 0.1 * sine(i)));
         let rise = 2f32.powf(RISE_DOUBLINGS_PER_S * 0.1);
         assert!((s.gain - rise).abs() < 0.01, "then it rises 12 dB/s: {}", s.gain);

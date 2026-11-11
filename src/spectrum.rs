@@ -1,6 +1,6 @@
 //! GUI-side output spectrum: Hann-windowed FFT of the newest audio samples (mid, (L+R)/2),
-//! averaged over 1/6 octave onto a log-frequency grid, with instant attack and a slow fall, plus
-//! a peak-hold trace that falls slower still. The audio thread only appends samples to
+//! averaged over 1/6 octave onto a log-frequency grid and smoothed along frequency, with a 40 ms
+//! rise and a slow fall, plus a peak-hold trace that falls slower still. The audio thread only appends samples to
 //! `Telemetry`'s ring; all FFT work happens here, once per GUI frame.
 
 use crate::Telemetry;
@@ -13,6 +13,10 @@ pub(crate) const FFT_N: usize = 4096;
 /// Display points, log-spaced from 20 Hz to 20 kHz (see `freq`).
 pub(crate) const POINTS: usize = 256;
 const FALL_DB_PER_S: f32 = 30.0;
+/// Rise time constant (s): long enough that single noisy frames do not flicker.
+const RISE_TAU: f32 = 0.040;
+/// [1 2 1]/4 passes along the frequency grid, about +-0.1 octave in total.
+const SMOOTH_PASSES: usize = 4;
 const PEAK_FALL_DB_PER_S: f32 = 6.0;
 const FLOOR_DB: f32 = -120.0;
 
@@ -32,6 +36,8 @@ pub(crate) struct Spectrum {
     pub(crate) db: [f32; POINTS],
     /// Peak hold of `db`, falling at `PEAK_FALL_DB_PER_S`.
     pub(crate) peak: [f32; POINTS],
+    /// False until the first frame, which sets `db` directly instead of rising into it.
+    primed: bool,
 }
 
 impl Spectrum {
@@ -53,6 +59,7 @@ impl Spectrum {
             power: vec![0.0; FFT_N / 2 + 1],
             db: [FLOOR_DB; POINTS],
             peak: [FLOOR_DB; POINTS],
+            primed: false,
         }
     }
 
@@ -85,7 +92,8 @@ impl Spectrum {
 
         let last = FFT_N / 2;
         let bins_per_hz = FFT_N as f32 / sample_rate;
-        for i in 0..POINTS {
+        let mut raw = [FLOOR_DB; POINTS];
+        for (i, out) in raw.iter_mut().enumerate() {
             let f = freq(i);
             // 1/6 octave wide: f * 2^(-1/12) .. f * 2^(1/12).
             let lo = (f * 0.943_874_3 * bins_per_hz).ceil() as usize;
@@ -101,8 +109,24 @@ impl Spectrum {
                 self.power[k] * (1.0 - frac) + self.power[(k + 1).min(last)] * frac
             };
             // Clamped so a non-finite value can never reach the painter.
-            let db = (10.0 * p.max(1e-12).log10()).clamp(FLOOR_DB, 20.0);
-            self.db[i] = db.max(self.db[i] - FALL_DB_PER_S * dt);
+            *out = (10.0 * p.max(1e-12).log10()).clamp(FLOOR_DB, 20.0);
+        }
+        for _ in 0..SMOOTH_PASSES {
+            let prev = raw;
+            for i in 0..POINTS {
+                let (a, b) = (prev[i.saturating_sub(1)], prev[(i + 1).min(POINTS - 1)]);
+                raw[i] = 0.25 * a + 0.5 * prev[i] + 0.25 * b;
+            }
+        }
+        let rise = if self.primed { 1.0 - (-dt / RISE_TAU).exp() } else { 1.0 };
+        self.primed = true;
+        for (i, &new) in raw.iter().enumerate() {
+            let cur = self.db[i];
+            self.db[i] = if new > cur {
+                cur + rise * (new - cur)
+            } else {
+                new.max(cur - FALL_DB_PER_S * dt)
+            };
             self.peak[i] = self.db[i].max(self.peak[i] - PEAK_FALL_DB_PER_S * dt);
         }
     }
