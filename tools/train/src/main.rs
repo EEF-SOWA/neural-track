@@ -12,7 +12,9 @@ use neural_master_dsp::features::{
     N_FEATURES, N_SETTINGS, SETTING_MAX, SETTING_MIN,
 };
 use neural_master_dsp::model::{N_HIDDEN1, N_HIDDEN2};
-use neural_master_dsp::{integrated_lufs, Analyzer, ChainParams, MasteringChain, Model};
+use neural_master_dsp::{
+    integrated_lufs, target_trim_step, Analyzer, ChainParams, LoudnessMeter, MasteringChain, Model,
+};
 use std::fs;
 use std::process;
 
@@ -707,6 +709,9 @@ struct Rendered {
     /// Max - min of each suggested setting (before the strength blend) after the first 5 s.
     wander: [f32; N_SETTINGS],
     at_ceiling: usize,
+    /// Final closed-loop trim and how many analysis steps reported the target out of reach.
+    trim: f32,
+    unreachable_steps: usize,
 }
 
 /// Run a signal through the plugin's own path: analyzer -> model every 200 ms -> chain, with
@@ -721,14 +726,23 @@ fn render_signal(frames: &[[f32; 2]], sr: f32, target: f32, strength: f32) -> Re
     let neutral = Settings::default().as_array();
     let (mut lo, mut hi) = ([f32::MAX; N_SETTINGS], [f32::MIN; N_SETTINGS]);
     let mut ai = Settings::default();
+    let (mut dry, mut wet) = (LoudnessMeter::new(sr), LoudnessMeter::new(sr));
+    let (mut trim, mut unreachable) = (0.0f32, 0usize);
     let mut out = Vec::with_capacity(frames.len());
     let mut at_ceiling = 0;
     for (i, &[l, r]) in frames.iter().enumerate() {
         analyzer.process_sample(l, r);
+        dry.process_sample(l, r);
         if i % interval == interval - 1 {
             let mut f = analyzer.snapshot();
             f.target_lufs = target;
             ai = Model::infer_settings(&f);
+            if strength > 0.0 {
+                let limiter_db = 20.0 * chain.limiter_gain().max(1e-6).log10();
+                let step = target_trim_step(trim, target, dry.loudness_db(), wet.loudness_db(), limiter_db);
+                trim = step.0;
+                unreachable += step.1 as usize;
+            }
             if i >= settle {
                 for (k, v) in ai.as_array().into_iter().enumerate() {
                     (lo[k], hi[k]) = (lo[k].min(v), hi[k].max(v));
@@ -739,16 +753,21 @@ fn render_signal(frames: &[[f32; 2]], sr: f32, target: f32, strength: f32) -> Re
             let a = ai.as_array();
             let blend: [f32; N_SETTINGS] =
                 std::array::from_fn(|k| neutral[k] + (a[k] - neutral[k]) * strength);
-            chain.set_target(to_chain_params(&settings_from(blend)));
+            let mut params = to_chain_params(&settings_from(blend));
+            if strength > 0.0 {
+                params.output_db += trim;
+            }
+            chain.set_target(params);
         }
         let (ol, or) = chain.process(l, r);
+        wet.process_sample(ol, or);
         if ol.abs().max(or.abs()) >= ceiling - 1e-6 {
             at_ceiling += 1;
         }
         out.push([ol, or]);
     }
     let wander = std::array::from_fn(|k| (hi[k] - lo[k]).max(0.0));
-    Rendered { out, wander, at_ceiling }
+    Rendered { out, wander, at_ceiling, trim, unreachable_steps: unreachable }
 }
 
 fn peak_db(frames: &[[f32; 2]]) -> f32 {
@@ -784,15 +803,15 @@ fn render_command(args: &[String]) -> Result<(), String> {
         "target {target} LUFS, AI strength {strength}, ceiling -1 dBFS. Loudness is integrated over the whole signal."
     );
     println!(
-        "{:<28} {:>7} {:>7} {:>6} {:>7} {:>9} {:>6} {:>6} {:>6}",
-        "signal", "in", "out", "miss", "peak", "ceiling%", "dIn", "dEQ", "dOut"
+        "{:<28} {:>7} {:>7} {:>6} {:>7} {:>9} {:>6} {:>6} {:>6} {:>6} {:>5}",
+        "signal", "in", "out", "miss", "peak", "ceiling%", "dIn", "dEQ", "dOut", "trim", "OOR"
     );
     for (name, sr, frames) in &signals {
         let r = render_signal(frames, *sr, target, strength);
         let (lin, lout) = (integrated_lufs(frames, *sr), integrated_lufs(&r.out, *sr));
         let w = r.wander;
         println!(
-            "{:<28} {:>7.1} {:>7.1} {:>+6.1} {:>7.1} {:>9.3} {:>6.1} {:>6.1} {:>6.1}",
+            "{:<28} {:>7.1} {:>7.1} {:>+6.1} {:>7.1} {:>9.3} {:>6.1} {:>6.1} {:>6.1} {:>+6.1} {:>5}",
             name,
             lin,
             lout,
@@ -802,12 +821,15 @@ fn render_command(args: &[String]) -> Result<(), String> {
             w[0],
             w[1].max(w[2]).max(w[3]),
             w[6],
+            r.trim,
+            r.unreachable_steps,
         );
         if let Some(dir) = &out_dir {
             let file = std::path::Path::new(name).file_stem().map_or(name.clone(), |s| s.to_string_lossy().into());
             write_wav(&format!("{dir}/{}.wav", file.replace(' ', "_")), &r.out, *sr)?;
         }
     }
+    println!("trim: final closed-loop level trim (dB). OOR: analysis steps with the target out of reach.");
     println!("dIn/dEQ/dOut: how far input gain, the largest EQ band and output trim move after the first 5 s (dB).");
     Ok(())
 }

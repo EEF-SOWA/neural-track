@@ -123,6 +123,40 @@ impl GainMatch {
     }
 }
 
+/// Most the target loop may add or remove, in dB.
+const MAX_TARGET_TRIM_DB: f32 = 12.0;
+/// Fraction of the loudness error corrected per step. With 200 ms steps this is a time constant of
+/// about 4 s: slow enough to follow the song's level, not its phrases.
+const TARGET_RATE: f32 = 0.05;
+/// Stop raising the level once the limiter is already taking this much off.
+const MAX_LIMITING_DB: f32 = 4.0;
+
+/// One step of the closed loop that trims the gain into the limiter until the processed signal's
+/// short-term loudness meets `target_lufs`. Call it once per analysis interval with the
+/// short-term loudness of the input and of the processed signal and the limiter's current gain
+/// reduction (dB, <= 0). Returns the new trim and whether the target is out of reach: more level
+/// would only mean more limiting, or the trim is at its limit. Silence holds the trim.
+pub fn target_trim_step(
+    trim_db: f32,
+    target_lufs: f32,
+    in_lufs: f32,
+    out_lufs: f32,
+    limiter_db: f32,
+) -> (f32, bool) {
+    if in_lufs < GATE_LUFS || out_lufs < GATE_LUFS {
+        return (trim_db, false);
+    }
+    let error = target_lufs - out_lufs;
+    if error > 0.0 && limiter_db < -MAX_LIMITING_DB {
+        return (trim_db, true);
+    }
+    let raw = trim_db + TARGET_RATE * error;
+    (
+        raw.clamp(-MAX_TARGET_TRIM_DB, MAX_TARGET_TRIM_DB),
+        raw > MAX_TARGET_TRIM_DB,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -266,5 +300,61 @@ mod tests {
         }
         assert!(gm.dry_db() < GATE_LUFS, "{}", gm.dry_db());
         assert!((quiet.1 - loud.1).abs() < 1e-3, "{loud:?} -> {quiet:?}");
+    }
+
+    /// Runs the loop around the real chain (neutral settings plus the trim) on steady pink noise.
+    fn settle(target: f32, scale: f32) -> (f32, bool) {
+        let mut chain = MasteringChain::new(SR);
+        let mut noise = Pink::new(5);
+        let (mut dry, mut wet) = (LoudnessMeter::new(SR), LoudnessMeter::new(SR));
+        let (mut trim, mut held) = (0.0, false);
+        for i in 0..(SR * 40.0) as usize {
+            let s = noise.next() * scale;
+            dry.process_sample(s, s);
+            let (l, r) = chain.process(s, s);
+            wet.process_sample(l, r);
+            if i % 9_600 == 9_599 {
+                let limiter_db = 20.0 * chain.limiter_gain().log10();
+                (trim, held) = target_trim_step(
+                    trim,
+                    target,
+                    dry.loudness_db(),
+                    wet.loudness_db(),
+                    limiter_db,
+                );
+                chain.set_target(ChainParams {
+                    output_db: trim,
+                    ..ChainParams::default()
+                });
+            }
+        }
+        (wet.loudness_db() - target, held)
+    }
+
+    #[test]
+    fn the_target_loop_lands_on_the_target_from_both_sides() {
+        for (target, scale) in [(-14.0, 1.0), (-20.0, 1.0), (-20.0, 0.3)] {
+            let (miss, held) = settle(target, scale);
+            assert!(
+                miss.abs() < 0.3,
+                "target {target}, scale {scale}: miss {miss} dB"
+            );
+            assert!(!held);
+        }
+    }
+
+    #[test]
+    fn the_target_loop_stops_when_only_limiting_could_reach_it() {
+        let (miss, held) = settle(-3.0, 1.0);
+        assert!(held, "should report the target as out of reach");
+        assert!(miss < -1.0, "{miss}");
+    }
+
+    #[test]
+    fn the_target_loop_holds_through_silence() {
+        assert_eq!(
+            target_trim_step(2.5, -14.0, -90.0, -90.0, 0.0),
+            (2.5, false)
+        );
     }
 }

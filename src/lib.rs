@@ -9,7 +9,8 @@
 use nih_plug::prelude::*;
 use nih_plug_egui::EguiState;
 use neural_master_dsp::{
-    Analyzer, ChainParams, GainMatch, MasteringChain, Model, Settings, LOOKAHEAD_SAMPLES,
+    target_trim_step, Analyzer, ChainParams, GainMatch, MasteringChain, Model, Settings,
+    LOOKAHEAD_SAMPLES,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -54,6 +55,9 @@ pub struct Telemetry {
     /// Gain-match trims in dB (<= 0) on the dry and on the processed path.
     pub trim_dry_db: AtomicF32,
     pub trim_wet_db: AtomicF32,
+    /// Closed-loop level trim towards the loudness target, and 1.0 when the target is out of reach.
+    pub target_trim_db: AtomicF32,
+    pub target_unreachable: AtomicF32,
     /// Post-chain mono samples for the GUI spectrum. One writer: the audio thread.
     scope: [AtomicF32; SCOPE_LEN],
     scope_pos: AtomicUsize,
@@ -91,6 +95,8 @@ impl Default for Telemetry {
             st_out: AtomicF32::new(-70.0),
             trim_dry_db: AtomicF32::new(0.0),
             trim_wet_db: AtomicF32::new(0.0),
+            target_trim_db: AtomicF32::new(0.0),
+            target_unreachable: AtomicF32::new(0.0),
             hist_in: std::array::from_fn(|_| AtomicF32::new(-70.0)),
             hist_out: std::array::from_fn(|_| AtomicF32::new(-70.0)),
             hist_pos: AtomicUsize::new(0),
@@ -240,6 +246,8 @@ pub struct NeuralMaster {
     chain: MasteringChain,
     matcher: GainMatch,
     last_ai: Settings,
+    /// Closed-loop trim (dB) into the limiter that makes the output meet `target_lufs`.
+    target_trim: f32,
 
     bypass_mix: f32,
     bypass_coeff: f32,
@@ -259,6 +267,7 @@ impl Default for NeuralMaster {
             chain: MasteringChain::new(48_000.0),
             matcher: GainMatch::new(48_000.0),
             last_ai: Settings::default(),
+            target_trim: 0.0,
             bypass_mix: 1.0,
             bypass_coeff: 0.01,
             analysis_interval: 9_600,
@@ -318,6 +327,10 @@ impl NeuralMaster {
             // A ceiling of 0 dBFS is the loosest the limiter allows.
             (target.output_db, target.ceiling_db) = (0.0, 0.0);
         }
+        // The target loop belongs to the assistant, so it is applied whenever the assistant is.
+        if strength > 0.0 {
+            target.output_db += self.target_trim;
+        }
         self.chain.set_target(target);
     }
 
@@ -352,6 +365,18 @@ impl NeuralMaster {
         t.set(&t.trim_dry_db, trim_dry);
         t.set(&t.trim_wet_db, trim_wet);
         t.hist_push(dry_db, wet_db);
+
+        if self.params.ai_assist.value() && self.params.ai_strength.value() > 0.0 {
+            let limiter_db = 20.0 * self.chain.limiter_gain().max(1e-6).log10();
+            let target = self.params.target_lufs.value();
+            let (trim, unreachable) =
+                target_trim_step(self.target_trim, target, dry_db, wet_db, limiter_db);
+            self.target_trim = trim;
+            t.set(&t.target_unreachable, if unreachable { 1.0 } else { 0.0 });
+        } else {
+            t.set(&t.target_unreachable, 0.0);
+        }
+        t.set(&t.target_trim_db, self.target_trim);
     }
 }
 
@@ -420,6 +445,7 @@ impl Plugin for NeuralMaster {
         self.chain.reset();
         self.matcher.reset();
         self.last_ai = Settings::default();
+        self.target_trim = 0.0;
         self.bypass_mix = 1.0;
         self.samples_to_analysis = self.analysis_interval;
         self.peak_in = 0.0;

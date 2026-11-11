@@ -515,11 +515,16 @@ fn rail(ui: &mut Ui, p: &NeuralMasterParams, t: &Telemetry) {
             format!("{:.1} LUFS*", load(&t.loudness)),
             TEXT,
         );
+        let unreachable = load(&t.target_unreachable) > 0.5;
         metric(
             ui,
-            "TARGET",
+            &if unreachable {
+                "TARGET: OUT OF REACH".to_string()
+            } else {
+                format!("TARGET  LEVEL {:+.1} dB", load(&t.target_trim_db))
+            },
             format!("{:.1} LUFS*", p.target_lufs.unmodulated_plain_value()),
-            ACCENT,
+            if unreachable { AMBER } else { ACCENT },
         );
         let lufs = |v: f32| {
             if v > -60.0 {

@@ -73,13 +73,39 @@ Two findings:
   signal, which is already above 0 dBFS at the input; a real WAV cannot exceed 0 dBFS. Fix in B or
   D by starting from the first inference, or by keeping the limiter on while AI is enabled.
 
-## Phase B: hit the target, closed loop (1–2 days)
+## Phase B: hit the target, closed loop (built 2026-11-11)
 
-- After the chain, compare the measured output loudness with `target_lufs` and trim the gain
-  into the limiter slowly (several seconds), within a limit.
-- `GainMatch` already runs a `LoudnessMeter` on the processed signal, so the measurement exists.
-- Report when the target cannot be reached under the ceiling instead of pushing the limiter harder.
-- Done when the steady cases land within ±0.5 LU and the moving cases within ±1.5 LU, at -14 and -9.
+- `target_trim_step` (`dsp/src/gain_match.rs`) runs every 200 ms. It compares the processed
+  signal's short-term loudness (the gain-match meter) with `target_lufs` and moves a trim into the
+  limiter by 5 % of the error per step, a time constant of about 4 s, within ±12 dB.
+- It holds during silence. It stops raising the level once the limiter takes more than 4 dB off,
+  or the trim is at +12 dB, and then reports the target as out of reach. The rail shows the
+  trim, or "TARGET: OUT OF REACH".
+- It applies whenever the assistant is on (AI on and strength > 0), not scaled by strength, so the
+  target is met at any strength.
+- Tested on the real chain: lands within 0.3 dB from both sides; reports out of reach when only
+  limiting could get there; holds through silence. `render` mirrors it.
+
+Results (`render --strength 1`, integrated, built-in set):
+
+| Signal | -14 before | -14 now | -9 before | -9 now |
+|---|---|---|---|---|
+| steady x0.1 | -6.5 | -0.2 | -11.1 | -1.7, out of reach |
+| steady x0.3 | -1.7 | +0.4 | -6.9 | -1.6, out of reach |
+| steady x1 | -1.7 | +0.3 | -8.6 | -1.7, out of reach |
+| steady x3 | -2.2 | +0.1 | -9.3 | -1.8, out of reach |
+| moving x0.1 | -12.3 | -1.2, out of reach (+12 dB cap) | -17.4 | -6.0, out of reach |
+| moving x0.3 | -7.5 | -0.3 | -12.4 | -2.7, out of reach |
+| moving x1 | -3.9 | +0.2 | -7.6 | -2.4, out of reach |
+| moving x3 | -3.1 | +0.2 | -5.5 | -2.7, out of reach |
+
+- **-14: met.** Steady within ±0.4, moving within ±0.3, except moving x0.1, which needs more than
+  +12 dB and says so.
+- **-9: not met, and reported.** Pink noise has about 12 dB of crest, so -9 LUFS under a -1 dBFS
+  ceiling needs more than the 4 dB of limiting the loop allows. Raising that limit is a product
+  decision. Phase D (a cleaner limiter) is what makes it acceptable.
+- **The inverted target response is gone.** Steady x1 now gives -13.7 at -14 and -10.7 at -9.
+- **Not fixed:** the first 200 ms after start are still an unlimited wire (see Phase A).
 
 ## Phase C: learn, then hold (1–2 days)
 
