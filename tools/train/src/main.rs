@@ -932,7 +932,7 @@ fn render_command(args: &[String]) -> Result<(), String> {
 }
 
 /// Random degradation and the settings that undo it. Only the invertible stages are used:
-/// input gain and width cancel exactly, EQ approximately (the parallel one-pole bands are not
+/// input gain and width cancel exactly, EQ approximately (the serial shelf/bell biquads are not
 /// exactly invertible by negated gains), and glue stays 0 because it cannot be undone. The
 /// attenuation keeps the limiter out, so the pair stays linear.
 fn synth_settings(rng: &mut Rng, peak_db: f32) -> (Settings, Settings) {
@@ -1089,6 +1089,136 @@ fn stats_command(path: &str) -> Result<(), String> {
     Ok(())
 }
 
+const SPECTRUM_FFT: usize = 4096;
+/// 1/6-octave bands from 20 Hz to 20 kHz: 6 * log2(1000) = 59.8, rounded up.
+const SPECTRUM_BANDS: usize = 60;
+
+/// In-place radix-2 FFT. `re` and `im` must have the same power-of-two length.
+fn fft(re: &mut [f32], im: &mut [f32]) {
+    let n = re.len();
+    let mut j = 0usize;
+    for i in 1..n {
+        let mut bit = n >> 1;
+        while j & bit != 0 {
+            j ^= bit;
+            bit >>= 1;
+        }
+        j ^= bit;
+        if i < j {
+            re.swap(i, j);
+            im.swap(i, j);
+        }
+    }
+    let mut len = 2;
+    while len <= n {
+        let angle = -std::f32::consts::TAU / len as f32;
+        let (wr, wi) = (angle.cos(), angle.sin());
+        for start in (0..n).step_by(len) {
+            let (mut cr, mut ci) = (1.0f32, 0.0f32);
+            for k in 0..len / 2 {
+                let (ur, ui) = (re[start + k], im[start + k]);
+                let (vr, vi) = (
+                    re[start + k + len / 2] * cr - im[start + k + len / 2] * ci,
+                    re[start + k + len / 2] * ci + im[start + k + len / 2] * cr,
+                );
+                re[start + k] = ur + vr;
+                im[start + k] = ui + vi;
+                re[start + k + len / 2] = ur - vr;
+                im[start + k + len / 2] = ui - vi;
+                let next = (cr * wr - ci * wi, cr * wi + ci * wr);
+                (cr, ci) = next;
+            }
+        }
+        len <<= 1;
+    }
+}
+
+/// Mean power per 1/6-octave band, in dB, with the overall level removed. Bands with no FFT
+/// bins (the lowest ones at short FFT sizes) are NaN and skipped by the distance.
+fn spectral_profile(frames: &[[f32; 2]], sample_rate: f32) -> [f32; SPECTRUM_BANDS] {
+    let n = SPECTRUM_FFT;
+    let mut band_of = [usize::MAX; SPECTRUM_FFT / 2];
+    let mut bins = [0usize; SPECTRUM_BANDS];
+    for (i, slot) in band_of.iter_mut().enumerate().skip(1) {
+        let f = i as f32 * sample_rate / n as f32;
+        if f < 20.0 || f >= 20_000.0 {
+            continue;
+        }
+        let k = (6.0 * (f / 20.0).log2()).floor() as usize;
+        if k < SPECTRUM_BANDS {
+            *slot = k;
+            bins[k] += 1;
+        }
+    }
+
+    let windows = frames.len() / n;
+    let mut power = [0.0f64; SPECTRUM_BANDS];
+    let mut re = vec![0.0f32; n];
+    let mut im = vec![0.0f32; n];
+    for w in 0..windows.max(1) {
+        for i in 0..n {
+            let frame = frames.get(w * n + i).copied().unwrap_or([0.0; 2]);
+            let window = 0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / n as f32).cos();
+            re[i] = 0.5 * (frame[0] + frame[1]) * window;
+            im[i] = 0.0;
+        }
+        fft(&mut re, &mut im);
+        for (i, &k) in band_of.iter().enumerate().skip(1) {
+            if k != usize::MAX {
+                power[k] += (re[i] * re[i] + im[i] * im[i]) as f64;
+            }
+        }
+    }
+
+    let mut profile = [f32::NAN; SPECTRUM_BANDS];
+    let mut sum = 0.0f32;
+    let mut count = 0usize;
+    for k in 0..SPECTRUM_BANDS {
+        if bins[k] > 0 && windows > 0 {
+            let mean = power[k] / (windows * bins[k]) as f64;
+            profile[k] = 10.0 * ((mean + 1e-12).log10() as f32);
+            sum += profile[k];
+            count += 1;
+        }
+    }
+    if count > 0 {
+        let average = sum / count as f32;
+        for value in &mut profile {
+            if value.is_finite() {
+                *value -= average;
+            }
+        }
+    }
+    profile
+}
+
+/// RMS of the level-normalised 1/6-octave profiles, in dB.
+fn spectral_distance(
+    a: &[[f32; 2]],
+    a_rate: f32,
+    b: &[[f32; 2]],
+    b_rate: f32,
+) -> f32 {
+    let (pa, pb) = (
+        spectral_profile(a, a_rate),
+        spectral_profile(b, b_rate),
+    );
+    let mut sum = 0.0f32;
+    let mut count = 0usize;
+    for (x, y) in pa.iter().zip(&pb) {
+        if x.is_finite() && y.is_finite() {
+            let d = x - y;
+            sum += d * d;
+            count += 1;
+        }
+    }
+    if count == 0 {
+        0.0
+    } else {
+        (sum / count as f32).sqrt()
+    }
+}
+
 /// One pair's loudness, peak and band-balance comparison.
 struct Comparison {
     lufs: [f32; 2],
@@ -1099,6 +1229,7 @@ struct Comparison {
     high: [f32; 2],
     correlation: [f32; 2],
     band_distance: f32,
+    spectral_db: f32,
 }
 
 fn compare_files(a_path: &str, b_path: &str) -> Result<Comparison, String> {
@@ -1124,6 +1255,7 @@ fn compare_files(a_path: &str, b_path: &str) -> Result<Comparison, String> {
         high: [xa.high_ratio, xb.high_ratio],
         correlation: [xa.correlation, xb.correlation],
         band_distance,
+        spectral_db: spectral_distance(&fa, a.sample_rate, &fb, b.sample_rate),
     })
 }
 
@@ -1178,6 +1310,7 @@ fn compare_command(args: &[String]) -> Result<(), String> {
         c.correlation[1] - c.correlation[0]
     );
     println!("band_distance,,,{:.4}", c.band_distance);
+    println!("spectral_1_6_db,,,{:.4}", c.spectral_db);
     Ok(())
 }
 
@@ -1212,9 +1345,11 @@ fn compare_set_command(args: &[String]) -> Result<(), String> {
     names.sort();
 
     let mut rows = vec![
-        "file,lufs_in,lufs_ref,lufs_diff,peak_in,peak_ref,peak_diff,band_distance".to_string(),
+        "file,lufs_in,lufs_ref,lufs_diff,peak_in,peak_ref,peak_diff,band_distance,spectral_1_6_db"
+            .to_string(),
     ];
-    let (mut pairs, mut lufs_sum, mut band_sum) = (0usize, 0.0f32, 0.0f32);
+    let (mut pairs, mut lufs_sum, mut band_sum, mut spectral_sum) =
+        (0usize, 0.0f32, 0.0f32, 0.0f32);
     for name in names {
         let reference = format!("{}/{name}", dirs[1]);
         if !std::path::Path::new(&reference).exists() {
@@ -1226,15 +1361,17 @@ fn compare_set_command(args: &[String]) -> Result<(), String> {
                 pairs += 1;
                 lufs_sum += (c.lufs[1] - c.lufs[0]).abs();
                 band_sum += c.band_distance;
+                spectral_sum += c.spectral_db;
                 rows.push(format!(
-                    "{name},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.4}",
+                    "{name},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.4},{:.4}",
                     c.lufs[0],
                     c.lufs[1],
                     c.lufs[1] - c.lufs[0],
                     c.peak[0],
                     c.peak[1],
                     c.peak[1] - c.peak[0],
-                    c.band_distance
+                    c.band_distance,
+                    c.spectral_db
                 ));
             }
             Err(e) => eprintln!("skip {name}: {e}"),
@@ -1250,9 +1387,11 @@ fn compare_set_command(args: &[String]) -> Result<(), String> {
     }
     if pairs > 0 {
         eprintln!(
-            "{pairs} pairs: mean |LUFS diff| {:.2} dB, mean band distance {:.4}",
+            "{pairs} pairs: mean |LUFS diff| {:.2} dB, mean band distance {:.4}, mean 1/6-octave \
+             distance {:.2} dB",
             lufs_sum / pairs as f32,
-            band_sum / pairs as f32
+            band_sum / pairs as f32,
+            spectral_sum / pairs as f32
         );
     }
     Ok(())
@@ -1633,5 +1772,39 @@ mod tests {
             assert!(label.width >= 0.7 && label.width <= 1.3);
             assert!(label.low_db.abs() <= 2.0 && label.high_db.abs() <= 2.0);
         }
+    }
+
+    #[test]
+    fn spectral_profile_peaks_at_a_tone_and_distance_is_zero_for_identical_input() {
+        let sr = 48_000.0;
+        let tone: Vec<[f32; 2]> = (0..48_000)
+            .map(|i| {
+                let s = 0.2 * (std::f32::consts::TAU * 1_000.0 * i as f32 / sr).sin();
+                [s, s]
+            })
+            .collect();
+        let profile = spectral_profile(&tone, sr);
+        let peak = profile
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| v.is_finite())
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map(|(i, _)| i)
+            .unwrap();
+        // 1 kHz is band floor(6 * log2(1000 / 20)) = 33.
+        assert!((32..=34).contains(&peak), "peak band {peak}");
+
+        assert_eq!(spectral_distance(&tone, sr, &tone, sr), 0.0);
+
+        let mut seed = 1u32;
+        let noise: Vec<[f32; 2]> = (0..48_000)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let s = (seed >> 8) as f32 / (1u32 << 24) as f32 - 0.5;
+                [s, s]
+            })
+            .collect();
+        let distance = spectral_distance(&tone, sr, &noise, sr);
+        assert!(distance > 3.0, "tone vs noise: {distance} dB");
     }
 }

@@ -28,8 +28,9 @@ input (stereo) ─┬─> Analyzer ─> 11 features ─> MLP (11-24-24-7) ─> 7
 
 Analysis reads the **pre-master** signal, so the inference loop has no feedback. Manual
 parameters and host automation stay authoritative: `AI Strength` is a crossfade between the
-manual controls and the network's recommendation. The delivery ceiling is a user parameter and is
-never predicted by the model.
+manual controls and the network's recommendation. The EQ is a serial low shelf at 200 Hz, a mid
+bell at 900 Hz and a high shelf at 4 kHz. The delivery ceiling is a user parameter and is never
+predicted by the model.
 
 The output stage is a **true-peak lookahead limiter**: peaks are detected on a 4× windowed-sinc
 interpolated signal, and the audio is delayed 96 samples (2 ms at 48 kHz) while a gain envelope
@@ -76,7 +77,7 @@ Swap in weights trained on real mastered material by keeping the same six consta
 | `input` | Input gain | -24..+24 dB | 0 |
 | `low` / `mid` / `high` | Parallel EQ bands | -12..+12 dB | 0 |
 | `glue` | Compressor amount | 0..100% | 0 |
-| `width` | Mid/side width; above 1x the side below 120 Hz fades to mono | 0..2x | 1 |
+| `width` | Mid/side width; above 1x the low side fades to mono and negative correlation backs off the widening | 0..2x | 1 |
 | `output` | Output trim | -24..+24 dB | 0 |
 | `ceiling` | True-peak limiter ceiling | -12..0 dBFS | -1 |
 | `ai_assist` | Enable AI blending | on/off | on |

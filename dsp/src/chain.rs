@@ -45,6 +45,141 @@ fn db_to_gain(db: f32) -> f32 {
     2.0f32.powf(db * 0.166_096_4)
 }
 
+/// Three-band EQ corner/centre frequencies and the mid bell width.
+const EQ_LOW_HZ: f32 = 200.0;
+const EQ_MID_HZ: f32 = 900.0;
+const EQ_HIGH_HZ: f32 = 4_000.0;
+const EQ_MID_Q: f32 = 0.7;
+
+/// Direct-form II transposed biquad coefficients. `a0` is normalised to 1.
+#[derive(Clone, Copy)]
+struct Biquad {
+    b0: f32,
+    b1: f32,
+    b2: f32,
+    a1: f32,
+    a2: f32,
+}
+
+impl Biquad {
+    const IDENTITY: Self = Self { b0: 1.0, b1: 0.0, b2: 0.0, a1: 0.0, a2: 0.0 };
+
+    #[inline]
+    fn process(&self, z: &mut [f32; 2], x: f32) -> f32 {
+        let y = self.b0 * x + z[0];
+        z[0] = self.b1 * x - self.a1 * y + z[1];
+        z[1] = self.b2 * x - self.a2 * y;
+        y
+    }
+}
+
+fn normalised(b0: f32, b1: f32, b2: f32, a0: f32, a1: f32, a2: f32) -> Biquad {
+    let inv = 1.0 / a0;
+    Biquad {
+        b0: b0 * inv,
+        b1: b1 * inv,
+        b2: b2 * inv,
+        a1: a1 * inv,
+        a2: a2 * inv,
+    }
+}
+
+/// RBJ low shelf with slope S = 1.
+fn low_shelf(db: f32, cos: f32, sin: f32) -> Biquad {
+    let a = db_to_gain(db * 0.5);
+    let sqrt_a = db_to_gain(db * 0.25);
+    let alpha = sin * std::f32::consts::FRAC_1_SQRT_2;
+    let two_sqrt_alpha = 2.0 * sqrt_a * alpha;
+    normalised(
+        a * ((a + 1.0) - (a - 1.0) * cos + two_sqrt_alpha),
+        2.0 * a * ((a - 1.0) - (a + 1.0) * cos),
+        a * ((a + 1.0) - (a - 1.0) * cos - two_sqrt_alpha),
+        (a + 1.0) + (a - 1.0) * cos + two_sqrt_alpha,
+        -2.0 * ((a - 1.0) + (a + 1.0) * cos),
+        (a + 1.0) + (a - 1.0) * cos - two_sqrt_alpha,
+    )
+}
+
+/// RBJ high shelf with slope S = 1.
+fn high_shelf(db: f32, cos: f32, sin: f32) -> Biquad {
+    let a = db_to_gain(db * 0.5);
+    let sqrt_a = db_to_gain(db * 0.25);
+    let alpha = sin * std::f32::consts::FRAC_1_SQRT_2;
+    let two_sqrt_alpha = 2.0 * sqrt_a * alpha;
+    normalised(
+        a * ((a + 1.0) + (a - 1.0) * cos + two_sqrt_alpha),
+        -2.0 * a * ((a - 1.0) + (a + 1.0) * cos),
+        a * ((a + 1.0) + (a - 1.0) * cos - two_sqrt_alpha),
+        (a + 1.0) - (a - 1.0) * cos + two_sqrt_alpha,
+        2.0 * ((a - 1.0) - (a + 1.0) * cos),
+        (a + 1.0) - (a - 1.0) * cos - two_sqrt_alpha,
+    )
+}
+
+/// RBJ peaking EQ.
+fn peaking(db: f32, cos: f32, sin: f32, q: f32) -> Biquad {
+    let a = db_to_gain(db * 0.5);
+    let alpha = sin / (2.0 * q);
+    normalised(
+        1.0 + alpha * a,
+        -2.0 * cos,
+        1.0 - alpha * a,
+        1.0 + alpha / a,
+        -2.0 * cos,
+        1.0 - alpha / a,
+    )
+}
+
+fn eq_filters(
+    low_db: f32,
+    mid_db: f32,
+    high_db: f32,
+    sample_rate: f32,
+) -> [Biquad; 3] {
+    let coeffs = |f: f32| {
+        let w = TAU * f / sample_rate;
+        (w.cos(), w.sin())
+    };
+    let (lc, ls) = coeffs(EQ_LOW_HZ);
+    let (mc, ms) = coeffs(EQ_MID_HZ);
+    let (hc, hs) = coeffs(EQ_HIGH_HZ);
+    [
+        low_shelf(low_db, lc, ls),
+        peaking(mid_db, mc, ms, EQ_MID_Q),
+        high_shelf(high_db, hc, hs),
+    ]
+}
+
+/// Magnitude response of the three-band EQ at `f`, in dB. Used by the editor curve.
+pub fn eq_response_db(
+    f: f32,
+    low_db: f32,
+    mid_db: f32,
+    high_db: f32,
+    sample_rate: f32,
+) -> f32 {
+    let nyquist = sample_rate * 0.5;
+    let f = f.clamp(1.0, (nyquist - 1.0).max(1.0));
+    let w = TAU * f / sample_rate;
+    let (cos, sin) = (w.cos(), w.sin());
+    let z1 = (cos, -sin);
+    let z2 = (cos * cos - sin * sin, -2.0 * cos * sin);
+    let mut total = 0.0f32;
+    for filter in eq_filters(low_db, mid_db, high_db, sample_rate) {
+        let num = (
+            filter.b0 + filter.b1 * z1.0 + filter.b2 * z2.0,
+            filter.b1 * z1.1 + filter.b2 * z2.1,
+        );
+        let den = (
+            1.0 + filter.a1 * z1.0 + filter.a2 * z2.0,
+            filter.a1 * z1.1 + filter.a2 * z2.1,
+        );
+        let mag2 = (num.0 * num.0 + num.1 * num.1) / (den.0 * den.0 + den.1 * den.1).max(1e-20);
+        total += 10.0 * mag2.max(1e-20).log10();
+    }
+    total
+}
+
 fn sinc(x: f32) -> f32 {
     if x.abs() < 1e-6 {
         1.0
@@ -127,8 +262,6 @@ impl ChainParams {
 
 pub struct MasteringChain {
     sample_rate: f32,
-    a_200: f32,
-    a_4000: f32,
     /// 30 ms parameter smoothing, 120 ms for glue/width.
     a_smooth: f32,
     a_slow: f32,
@@ -144,22 +277,24 @@ pub struct MasteringChain {
     side_hp_b: [f32; 3],
     side_hp_a: [f32; 3],
     side_hp_z: [[f32; 2]; 2],
+    /// Slow stereo-correlation estimate (300 ms) for backing off the widener.
+    corr_l: f32,
+    corr_r: f32,
+    corr_lr: f32,
+    a_corr: f32,
 
     target: ChainParams,
     cur: ChainParams,
 
     g_in: f32,
-    g_low: f32,
-    g_mid: f32,
-    g_high: f32,
     g_out: f32,
     ceiling: f32,
     last_db: [f32; 6],
 
-    lp_200_l: f32,
-    lp_4000_l: f32,
-    lp_200_r: f32,
-    lp_4000_r: f32,
+    /// Three serial biquads (low shelf, mid bell, high shelf) and their state per channel.
+    eq: [Biquad; 3],
+    eq_z: [[[f32; 2]; 2]; 3],
+
     sc: [f32; 4],
     rms_sq: f32,
     lvl_sq: f32,
@@ -213,8 +348,6 @@ impl MasteringChain {
         let target = ChainParams::default();
         let mut this = Self {
             sample_rate,
-            a_200: 0.0,
-            a_4000: 0.0,
             a_smooth: 0.0,
             a_slow: 0.0,
             a_env_attack: 0.0,
@@ -226,19 +359,18 @@ impl MasteringChain {
             side_hp_b: [0.0; 3],
             side_hp_a: [0.0; 3],
             side_hp_z: [[0.0; 2]; 2],
+            corr_l: 0.0,
+            corr_r: 0.0,
+            corr_lr: 0.0,
+            a_corr: 0.0,
             target,
             cur: target,
             g_in: 1.0,
-            g_low: 1.0,
-            g_mid: 1.0,
-            g_high: 1.0,
             g_out: 1.0,
             ceiling: db_to_gain(target.ceiling_db),
             last_db: [f32::NAN; 6],
-            lp_200_l: 0.0,
-            lp_4000_l: 0.0,
-            lp_200_r: 0.0,
-            lp_4000_r: 0.0,
+            eq: [Biquad::IDENTITY; 3],
+            eq_z: [[[0.0; 2]; 2]; 3],
             sc: [0.0; 4],
             rms_sq: 0.0,
             lvl_sq: 0.0,
@@ -277,8 +409,6 @@ impl MasteringChain {
     pub fn prepare(&mut self, sample_rate: f32) {
         self.sample_rate = sample_rate.max(1.0);
         let sr = self.sample_rate;
-        self.a_200 = 1.0 - (-TAU * 200.0 / sr).exp();
-        self.a_4000 = 1.0 - (-TAU * 4_000.0 / sr).exp();
         self.a_smooth = 1.0 - (-1.0 / (0.030 * sr)).exp();
         self.a_slow = 1.0 - (-1.0 / (0.120 * sr)).exp();
         self.a_env_attack = 1.0 - (-1.0 / (0.005 * sr)).exp();
@@ -287,6 +417,7 @@ impl MasteringChain {
         self.a_rms = 1.0 - (-1.0 / (0.010 * sr)).exp();
         self.a_lvl = 1.0 - (-1.0 / (3.0 * sr)).exp();
         self.a_mk = 1.0 - (-1.0 / (1.0 * sr)).exp();
+        self.a_corr = 1.0 - (-1.0 / (0.300 * sr)).exp();
         let w0 = TAU * 120.0 / sr;
         let (sin, cos) = (w0.sin(), w0.cos());
         let alpha = sin * std::f32::consts::FRAC_1_SQRT_2;
@@ -310,10 +441,8 @@ impl MasteringChain {
 
     pub fn reset(&mut self) {
         self.cur = self.target;
-        self.lp_200_l = 0.0;
-        self.lp_4000_l = 0.0;
-        self.lp_200_r = 0.0;
-        self.lp_4000_r = 0.0;
+        self.eq_z = [[[0.0; 2]; 2]; 3];
+        (self.corr_l, self.corr_r, self.corr_lr) = (0.0, 0.0, 0.0);
         (self.sc, self.rms_sq, self.lvl_sq, self.gr_db_avg) = ([0.0; 4], 0.0, 0.0, 0.0);
         self.gr = 1.0;
         self.side_hp_z = [[0.0; 2]; 2];
@@ -382,7 +511,7 @@ impl MasteringChain {
     }
 
     /// Recompute gain factors only when a dB value has actually moved. During steady state this
-    /// avoids several `exp2f` calls per sample.
+    /// avoids several `exp2f` calls per sample; the EQ coefficients follow in 0.02 dB steps.
     fn refresh_gains(&mut self) {
         let dbs = [
             self.cur.input_db,
@@ -392,33 +521,27 @@ impl MasteringChain {
             self.cur.output_db,
             self.cur.ceiling_db,
         ];
+        let mut eq_dirty = false;
         for i in 0..6 {
             if !self.last_db[i].is_finite() || (dbs[i] - self.last_db[i]).abs() > 0.02 {
                 self.last_db[i] = dbs[i];
-                let g = db_to_gain(dbs[i]);
                 match i {
-                    0 => self.g_in = g,
-                    1 => self.g_low = g,
-                    2 => self.g_mid = g,
-                    3 => self.g_high = g,
-                    4 => self.g_out = g,
-                    5 => self.ceiling = g,
+                    0 => self.g_in = db_to_gain(dbs[i]),
+                    1..=3 => eq_dirty = true,
+                    4 => self.g_out = db_to_gain(dbs[i]),
+                    5 => self.ceiling = db_to_gain(dbs[i]),
                     _ => unreachable!(),
                 }
             }
         }
-    }
-
-    #[inline]
-    fn split(&mut self, x: f32, left: bool) -> (f32, f32, f32) {
-        let (lp200, lp4000) = if left {
-            (&mut self.lp_200_l, &mut self.lp_4000_l)
-        } else {
-            (&mut self.lp_200_r, &mut self.lp_4000_r)
-        };
-        *lp200 = flush(*lp200 + self.a_200 * (x - *lp200));
-        *lp4000 = flush(*lp4000 + self.a_4000 * (x - *lp4000));
-        (*lp200, *lp4000 - *lp200, x - *lp4000)
+        if eq_dirty {
+            self.eq = eq_filters(
+                self.cur.low_db,
+                self.cur.mid_db,
+                self.cur.high_db,
+                self.sample_rate,
+            );
+        }
     }
 
     /// Two cascaded Butterworth biquads: a 4th-order Linkwitz-Riley high-pass at 120 Hz.
@@ -472,9 +595,9 @@ impl MasteringChain {
         c.width += self.a_slow * (t.width - c.width);
         self.refresh_gains();
 
-        // 2. Keep the band-split state warm even when bypassed, so re-engaging does not click.
-        let (low_l, mid_l, high_l) = self.split(l, true);
-        let (low_r, mid_r, high_r) = self.split(r, false);
+        // 2. Input gain and EQ always run, so the filter state stays warm when the wire is
+        //    selected and re-engaging does not click.
+        let (eq_l, eq_r) = self.eq_process(l, r);
         // Wait for the limiter to release first, or dropping to the wire steps the gain up.
         // 0.999, not 1.0: the f32 one-pole release stalls just short of unity.
         let unity = !self.always_limit
@@ -484,7 +607,7 @@ impl MasteringChain {
         let (out_l, out_r) = if unity {
             (l, r)
         } else {
-            self.color(low_l, mid_l, high_l, low_r, mid_r, high_r)
+            self.color(eq_l, eq_r)
         };
 
         // 6. True-peak lookahead limiter. The detector also runs at unity, so re-engaging finds
@@ -519,23 +642,23 @@ impl MasteringChain {
         (ol, or)
     }
 
-    /// Steps 3-5: parallel EQ and input gain, glue compressor, width and output gain.
+    /// Steps 1-2: input gain followed by the three serial EQ biquads.
     #[inline]
-    #[allow(clippy::too_many_arguments)]
-    fn color(
-        &mut self,
-        low_l: f32,
-        mid_l: f32,
-        high_l: f32,
-        low_r: f32,
-        mid_r: f32,
-        high_r: f32,
-    ) -> (f32, f32) {
-        // 3. Parallel EQ + input gain.
-        let mut out_l =
-            (low_l * self.g_low + mid_l * self.g_mid + high_l * self.g_high) * self.g_in;
-        let mut out_r =
-            (low_r * self.g_low + mid_r * self.g_mid + high_r * self.g_high) * self.g_in;
+    fn eq_process(&mut self, l: f32, r: f32) -> (f32, f32) {
+        let (mut l, mut r) = (l * self.g_in, r * self.g_in);
+        for band in 0..3 {
+            let filter = self.eq[band];
+            l = filter.process(&mut self.eq_z[band][0], l);
+            r = filter.process(&mut self.eq_z[band][1], r);
+        }
+        (l, r)
+    }
+
+    /// Steps 3-5: glue compressor, width and output gain.
+    #[inline]
+    fn color(&mut self, eq_l: f32, eq_r: f32) -> (f32, f32) {
+        let mut out_l = eq_l;
+        let mut out_r = eq_r;
 
         // 4. Glue compressor: 100 Hz sidechain, stereo-linked 10 ms RMS, soft knee, threshold
         // relative to the 3 s mean level so `glue` acts the same at any input level, makeup from
@@ -576,12 +699,22 @@ impl MasteringChain {
         out_r *= comp_gain;
 
         // 5. Mid/side width. Above unity the low side (below 120 Hz) is faded towards mono as
-        // the widening grows, so the bass does not spread; at or below unity the old law holds.
+        // the widening grows, so the bass does not spread. A negative correlation estimate also
+        // backs the widening off towards unity; at or below unity the old law holds.
+        self.corr_l = flush(self.corr_l + self.a_corr * (out_l * out_l - self.corr_l));
+        self.corr_r = flush(self.corr_r + self.a_corr * (out_r * out_r - self.corr_r));
+        self.corr_lr = flush(self.corr_lr + self.a_corr * (out_l * out_r - self.corr_lr));
+        let corr = (self.corr_lr / (self.corr_l * self.corr_r).max(1e-12).sqrt()).clamp(-1.0, 1.0);
         let mid = 0.5 * (out_l + out_r);
         let side_raw = 0.5 * (out_l - out_r);
         let high_side = self.side_highpass(side_raw);
         let low_side = side_raw - high_side;
         let width = self.cur.width;
+        let width = if width > 1.0 && corr < 0.0 {
+            1.0 + (width - 1.0) * (1.0 + corr)
+        } else {
+            width
+        };
         let side = if width <= 1.0 {
             side_raw * width
         } else {
@@ -959,8 +1092,8 @@ mod tests {
             );
             let mut peak = 0.0f32;
             for i in 0..24_000 {
-                let s = 0.1 * (TAU * freq * i as f32 / 48_000.0).sin();
-                let (l, _) = c.process(s, -s);
+                let s = (TAU * freq * i as f32 / 48_000.0).sin();
+                let (l, _) = c.process(0.1 * s + 0.02 * s, 0.1 * s - 0.02 * s);
                 if i > 12_000 {
                     peak = peak.max(l.abs());
                 }
@@ -968,9 +1101,81 @@ mod tests {
             peak
         };
         let bass = peak_at(60.0);
-        let treble = peak_at(8_000.0);
-        assert!(bass < 0.03, "60 Hz side leaked through the widener: {bass}");
-        assert!(treble > 0.15, "8 kHz side was not widened: {treble}");
+        let treble = peak_at(6_000.0);
+        assert!(bass < 0.11, "60 Hz side leaked through the widener: {bass}");
+        assert!(treble > 0.13, "6 kHz side was not widened: {treble}");
+    }
+
+    #[test]
+    fn negative_correlation_backs_the_widening_off() {
+        let mut c = MasteringChain::new(48_000.0);
+        engaged(
+            &mut c,
+            ChainParams {
+                width: 2.0,
+                ceiling_db: 0.0,
+                ..ChainParams::default()
+            },
+        );
+        let mut peak = 0.0f32;
+        for i in 0..96_000 {
+            let s = 0.1 * (TAU * 6_000.0 * i as f32 / 48_000.0).sin();
+            let (l, _) = c.process(s, -s);
+            if i > 48_000 {
+                peak = peak.max(l.abs());
+            }
+        }
+        assert!(peak < 0.12, "anti-correlated side was still widened: {peak}");
+    }
+
+    #[test]
+    fn eq_response_matches_the_biquad_shelves_and_bell() {
+        let sr = 48_000.0;
+        assert!(eq_response_db(1_000.0, 0.0, 0.0, 0.0, sr).abs() < 1e-3);
+        assert!((eq_response_db(20.0, 6.0, 0.0, 0.0, sr) - 6.0).abs() < 0.5);
+        assert!(eq_response_db(10_000.0, 6.0, 0.0, 0.0, sr).abs() < 0.5);
+        assert!((eq_response_db(900.0, 0.0, 6.0, 0.0, sr) - 6.0).abs() < 0.5);
+        assert!(eq_response_db(20.0, 0.0, 6.0, 0.0, sr).abs() < 1.0);
+        assert!((eq_response_db(15_000.0, 0.0, 0.0, 6.0, sr) - 6.0).abs() < 0.5);
+        assert!(eq_response_db(20.0, 0.0, 0.0, 6.0, sr).abs() < 0.5);
+    }
+
+    #[test]
+    fn eq_biquads_deliver_the_reported_gain() {
+        let measure = |freq: f32, low: f32, mid: f32, high: f32| {
+            let mut c = MasteringChain::new(48_000.0);
+            engaged(
+                &mut c,
+                ChainParams {
+                    low_db: low,
+                    mid_db: mid,
+                    high_db: high,
+                    ceiling_db: 0.0,
+                    ..ChainParams::default()
+                },
+            );
+            let mut peak = 0.0f32;
+            for i in 0..24_000 {
+                let s = 0.1 * (TAU * freq * i as f32 / 48_000.0).sin();
+                let (l, _) = c.process(s, s);
+                if i > 12_000 {
+                    peak = peak.max(l.abs());
+                }
+            }
+            20.0 * (peak / 0.1).log10()
+        };
+        for (freq, low, mid, high) in [
+            (60.0, 6.0, 0.0, 0.0),
+            (900.0, 0.0, 6.0, 0.0),
+            (8_000.0, 0.0, 0.0, 6.0),
+        ] {
+            let measured = measure(freq, low, mid, high);
+            let expected = eq_response_db(freq, low, mid, high, 48_000.0);
+            assert!(
+                (measured - expected).abs() < 0.5,
+                "{freq} Hz: measured {measured:.2} dB, response {expected:.2} dB"
+            );
+        }
     }
 
     #[test]

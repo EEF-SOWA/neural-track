@@ -628,20 +628,9 @@ fn amp_db(amplitude: f32) -> f32 {
     }
 }
 
-/// Magnitude of the chain's parallel band split (200 Hz / 4 kHz one-poles) at `f`.
-fn eq_db(f: f32, low_db: f32, mid_db: f32, high_db: f32) -> f32 {
-    let gain = |db: f32| 10f32.powf(db / 20.0);
-    let (gl, gm, gh) = (gain(low_db), gain(mid_db), gain(high_db));
-    let pole = |fc: f32| {
-        let x = f / fc;
-        let d = 1.0 + x * x;
-        (1.0 / d, -x / d)
-    };
-    let (ar, ai) = pole(200.0);
-    let (br, bi) = pole(4000.0);
-    let re = gh + (gm - gh) * br + (gl - gm) * ar;
-    let im = (gm - gh) * bi + (gl - gm) * ai;
-    10.0 * (re * re + im * im).max(1e-12).log10()
+/// Magnitude of the chain's three-band biquad EQ at `f`.
+fn eq_db(f: f32, low_db: f32, mid_db: f32, high_db: f32, sample_rate: f32) -> f32 {
+    neural_master_dsp::eq_response_db(f, low_db, mid_db, high_db, sample_rate)
 }
 
 fn eq_display(
@@ -655,6 +644,7 @@ fn eq_display(
     const POINTS: usize = 96;
     const SPEC_FLOOR_DB: f32 = -90.0;
     const SPEC_CEIL_DB: f32 = -10.0;
+    let sample_rate = load(&t.sample_rate).max(8_000.0);
 
     let (rect, canvas_resp) =
         ui.allocate_exact_size(vec2(ui.available_width(), ANALYZER_H), Sense::hover());
@@ -852,7 +842,7 @@ fn eq_display(
                 let f = 20.0 * 1000f32.powf(i as f32 / (POINTS - 1) as f32);
                 pos2(
                     x(f),
-                    y(eq_db(f, g[0], g[1], g[2]).clamp(-DB_RANGE, DB_RANGE)),
+                    y(eq_db(f, g[0], g[1], g[2], sample_rate).clamp(-DB_RANGE, DB_RANGE)),
                 )
             })
             .collect()
@@ -952,7 +942,7 @@ fn eq_display(
             painter.line_segment([pos2(rect.left(), hover.y), pos2(rect.right(), hover.y)], Stroke::new(1.0_f32, cross_col));
             let hf = inv_x(hover.x);
             let spec_db_at = SPEC_CEIL_DB - ((hover.y - rect.top()) / rect.height()) * (SPEC_CEIL_DB - SPEC_FLOOR_DB);
-            let eq_at = eq_db(hf, applied[0], applied[1], applied[2]);
+            let eq_at = eq_db(hf, applied[0], applied[1], applied[2], sample_rate);
             let f_label = if hf >= 1000.0 {
                 format!("{:.2} kHz", hf / 1000.0)
             } else {
@@ -982,7 +972,10 @@ fn eq_display(
         AMBER,
     );
 
-    let delta = |f: f32| eq_db(f, ai[0], ai[1], ai[2]) - eq_db(f, manual[0], manual[1], manual[2]);
+    let delta = |f: f32| {
+        eq_db(f, ai[0], ai[1], ai[2], sample_rate)
+            - eq_db(f, manual[0], manual[1], manual[2], sample_rate)
+    };
     ui.label(small(
         format!(
             "AI DELTA   100 Hz {:+.1}   1 kHz {:+.1}   10 kHz {:+.1} dB     SPECTRUM dBFS (L) · EQ dB (R)",
@@ -2036,10 +2029,10 @@ mod tests {
     #[test]
     fn eq_curve_matches_band_gains() {
         for f in [20.0, 200.0, 1000.0, 4000.0, 20_000.0] {
-            assert!(eq_db(f, 0.0, 0.0, 0.0).abs() < 1e-3, "unity at {f}");
+            assert!(eq_db(f, 0.0, 0.0, 0.0, 48_000.0).abs() < 1e-3, "unity at {f}");
         }
-        assert!((eq_db(1.0, 6.0, 0.0, -3.0) - 6.0).abs() < 0.05);
-        assert!((eq_db(1.0e6, 6.0, 0.0, -3.0) + 3.0).abs() < 0.05);
+        assert!((eq_db(1.0, 6.0, 0.0, -3.0, 48_000.0) - 6.0).abs() < 0.05);
+        assert!((eq_db(1.0e6, 6.0, 0.0, -3.0, 48_000.0) + 3.0).abs() < 0.05);
     }
 
     #[test]

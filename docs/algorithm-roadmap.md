@@ -171,14 +171,23 @@ Was: peak detector, hard knee, threshold fixed in dBFS, no sidechain filter, mak
   (two `log10` and two `powf` per sample), and a listening comparison. The constants (1 dB / 6 dB
   offset, ratio, half makeup) are first guesses.
 
-## Phase F: equalizer filters (3–5 days)
+## Phase F: equalizer filters (built 2026-11-18)
 
-Now: one-pole splits at 200 Hz and 4 kHz (6 dB/octave), so each band leaks widely into the others.
+Was: one-pole splits at 200 Hz and 4 kHz (6 dB/octave), so each band leaked widely into the others.
 
-- Low shelf, bell and high shelf biquads, with the unity case still bit-exact.
-- The model's three outputs keep their meaning, so the teacher and weights need retraining and
-  `eq_db` in the editor needs the new response.
-- Done when the retrained parity test passes and the display matches a measured sweep within 0.5 dB.
+- Now: serial RBJ biquads — low shelf at 200 Hz, mid bell at 900 Hz (Q 0.7), high shelf at 4 kHz,
+  slope 1. Input gain runs before the filters; glue/width/output follow as before.
+- The neutral case stays a wire: at 0 dB the shelf coefficients reduce to identity and the wire
+  path is still bit-exact. The filters run even when the wire is selected, so re-engaging does
+  not click.
+- `eq_response_db` exposes the analytic response; the editor curve and the AI-delta labels use it,
+  so the display follows the filters instead of the old one-pole approximation.
+- Tested: analytic response at the shelf/bell frequencies, measured sine gain within 0.5 dB of
+  the response, unity response within 1e-3 dB, and the existing wire/width/limiter tests.
+- The model outputs keep their meaning, so the shipped weights were not retrained. A retrain is
+  only needed if the teacher's band-gain calibration should change.
+- Existing fitted labels (`fit`/SonicMaster) were produced through the old one-pole EQ; rerun
+  `fit` before comparing real-data holdout numbers against the new chain.
 
 ## Phase G-lite: reference 3-band match (built 2026-11-18)
 
@@ -206,14 +215,15 @@ labelled data for the EQ.
 - The MLP then covers only what a curve cannot: glue, width and gain staging. Or it is retired.
 - Done when the band error against the target falls on the test set and you prefer it by ear.
 
-## Phase H: imager (built 2026-11-18, bass part)
+## Phase H: imager (built 2026-11-18)
 
 - Above unity width, the side signal below 120 Hz is faded towards mono with a 4th-order
   Linkwitz-Riley high-pass as the widening grows; at or below unity the old width law is
   unchanged, so the neutral setting stays a wire.
-- Tested: at width 2 a 60 Hz side tone falls from 0.1 to 0.012 while an 8 kHz side tone rises to
-  0.177. `zero_width_is_mono` still passes.
-- Not built: reducing widening automatically when the correlation goes negative.
+- A slow (300 ms) stereo-correlation estimate backs the widening off towards unity when the
+  correlation goes negative. Narrowing below unity is left to the user.
+- Tested: at width 2 a 60 Hz side tone is attenuated while a 6 kHz side tone is widened; an
+  anti-correlated 6 kHz side is held near unity width. `zero_width_is_mono` still passes.
 
 ## Phase I: model and data (open-ended)
 
@@ -242,18 +252,18 @@ per song, so the holdout leaked songs. Fixed before growing the model.
 - Built: `synth <in.wav> <out.wav> [--seed N] [--group NAME] [--target LUFS]` applies a random
   inverse chain (input gain, EQ, width) to a source master, writes the degraded WAV and prints
   the exact label row. Glue and the limiter cannot be inverted; those labels stay at 0 and the
-  headroom keeps the limiter out. The EQ labels are approximate because the parallel one-pole
-  split is not exactly invertible by negated gains.
+  headroom keeps the limiter out. The EQ labels are approximate because the serial shelf/bell
+  biquads are not exactly invertible by negated gains.
 - Built: the WAV reader accepts `WAVE_FORMAT_EXTENSIBLE`, so the Ozone reference WAVs load.
-- Built: `compare <a.wav> <b.wav>` reports integrated LUFS, crest, peak, band ratios and a
-  band-balance distance; `compare-set <in-dir> <out-dir> [--out report.csv]` does the same for
-  every matching WAV, so the `data/ozone/in` ↔ `out` pairs can be judged as a set. The local 11
-  pairs show a mean 9.27 dB LUFS lift and a mean band distance of 0.078.
+- Built: `compare <a.wav> <b.wav>` reports integrated LUFS, crest, peak, band ratios, a
+  band-balance distance and the 1/6-octave distance; `compare-set <in-dir> <out-dir>
+  [--out report.csv]` does the same for every matching WAV, so the `data/ozone/in` ↔ `out`
+  pairs can be judged as a set. The local 11 pairs show a mean 9.27 dB LUFS lift, a mean band
+  distance of 0.078 and a mean 1/6-octave distance of 4.56 dB.
 - Built: `--eval-only` trains in memory and reports the holdout without rewriting
   `dsp/src/weights.rs` or `docs/model-report.md`. The grouped rerun (187 rows from 29 songs)
   gives MSE 0.247 and EQ MAE 2.3–2.9 dB: leakage was not the main cause, the labels are still
   the limit.
-- Not built: a 1/6-octave spectral distance. `compare` uses the analyzer's three band ratios.
 - Done when the grouped holdout is reported and `synth` rows train without touching the
   SonicMaster labels.
 

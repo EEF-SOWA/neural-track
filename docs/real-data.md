@@ -97,8 +97,9 @@ the label row that teaches the model to undo it. No new labelled audio is needed
 ```
 
 - Only invertible stages are used: input gain and width cancel exactly, EQ approximately
-  (negated gains on a parallel one-pole split are not an exact inverse), and glue stays 0 because
-  it cannot be undone. The input attenuation keeps the limiter out, so the pair stays linear.
+  (negated gains on the serial shelf/bell biquads are not an exact inverse), and glue stays 0
+  because it cannot be undone. The input attenuation keeps the limiter out, so the pair stays
+  linear.
 - The label is the inverse, not a musical decision: it restores the source, it does not master
   it to `target_lufs`. Mix these rows with teacher or fitted rows instead of replacing them.
 - The output header starts with `song`, so a directory of synthesized rows can be concatenated
