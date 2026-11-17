@@ -224,7 +224,63 @@ fn module<R>(
     glass_panel(ui, Some(card_accent), head, add)
 }
 
-/// Illuminated glass toggle pill with an LED indicator dot.
+/// Illuminated glass control. `Some(active)` draws a toggle LED, `None` is a one-shot button.
+fn neon_control(
+    ui: &mut Ui,
+    label: &str,
+    active: Option<bool>,
+    enabled: bool,
+    accent: Color32,
+    height: f32,
+) -> egui::Response {
+    let font = FontId::proportional(10.0);
+    let galley = ui.painter().layout_no_wrap(label.to_string(), font, TEXT);
+    let led = active.is_some();
+    let w = galley.size().x + if led { 22.0 } else { 18.0 };
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, height), sense);
+    let p = ui.painter();
+    let hovered = enabled && resp.hovered();
+    let on = active.unwrap_or(false);
+
+    let (fill, border) = match active {
+        Some(on) if on => (
+            accent.gamma_multiply(if hovered { 0.24 } else { 0.16 }),
+            accent.gamma_multiply(0.85),
+        ),
+        Some(_) if hovered => (PANEL_TOP, SPECULAR),
+        Some(_) => (WELL, EDGE),
+        None if enabled => (
+            accent.gamma_multiply(if hovered { 0.30 } else { 0.20 }),
+            accent.gamma_multiply(if hovered { 1.0 } else { 0.85 }),
+        ),
+        None => (WELL, EDGE),
+    };
+    p.rect_filled(rect, 3.0_f32, fill);
+    p.rect_stroke(rect, 3.0_f32, Stroke::new(1.0_f32, border), egui::StrokeKind::Inside);
+
+    if let Some(lit) = active {
+        let dot = pos2(rect.left() + 8.0, rect.center().y);
+        if lit {
+            p.circle_filled(dot, 4.0, accent.gamma_multiply(0.3));
+            p.circle_filled(dot, 2.2, accent);
+        } else {
+            p.circle_filled(dot, 2.0, DIM.gamma_multiply(0.4));
+        }
+    }
+    let text_x = if led {
+        rect.left() + 14.0
+    } else {
+        rect.center().x - galley.size().x * 0.5
+    };
+    p.galley(
+        pos2(text_x, rect.center().y - galley.size().y * 0.5),
+        galley,
+        if on || (active.is_none() && enabled) { TEXT } else { DIM },
+    );
+    resp
+}
+
 fn neon_pill(
     ui: &mut Ui,
     label: &str,
@@ -232,43 +288,7 @@ fn neon_pill(
     accent: Color32,
     height: f32,
 ) -> egui::Response {
-    let font = FontId::proportional(10.0);
-    let galley = ui.painter().layout_no_wrap(label.to_string(), font, TEXT);
-    let w = galley.size().x + 22.0;
-    let (rect, resp) = ui.allocate_exact_size(vec2(w, height), Sense::click());
-    let p = ui.painter();
-    let hovered = resp.hovered();
-
-    let fill = if active {
-        accent.gamma_multiply(if hovered { 0.24 } else { 0.16 })
-    } else if hovered {
-        PANEL_TOP
-    } else {
-        WELL
-    };
-    let border = if active {
-        accent.gamma_multiply(0.85)
-    } else if hovered {
-        SPECULAR
-    } else {
-        EDGE
-    };
-    p.rect_filled(rect, 3.0_f32, fill);
-    p.rect_stroke(rect, 3.0_f32, Stroke::new(1.0_f32, border), egui::StrokeKind::Inside);
-
-    let led = pos2(rect.left() + 8.0, rect.center().y);
-    if active {
-        p.circle_filled(led, 4.0, accent.gamma_multiply(0.3));
-        p.circle_filled(led, 2.2, accent);
-    } else {
-        p.circle_filled(led, 2.0, DIM.gamma_multiply(0.4));
-    }
-    p.galley(
-        pos2(rect.left() + 14.0, rect.center().y - galley.size().y * 0.5),
-        galley,
-        if active { TEXT } else { DIM },
-    );
-    resp
+    neon_control(ui, label, Some(active), true, accent, height)
 }
 
 fn param_pill(
@@ -294,31 +314,7 @@ fn neon_button(
     accent: Color32,
     height: f32,
 ) -> egui::Response {
-    let font = FontId::proportional(10.0);
-    let galley = ui.painter().layout_no_wrap(label.to_string(), font, TEXT);
-    let w = galley.size().x + 18.0;
-    let sense = if enabled { Sense::click() } else { Sense::hover() };
-    let (rect, resp) = ui.allocate_exact_size(vec2(w, height), sense);
-    let p = ui.painter();
-    let hovered = enabled && resp.hovered();
-    let fill = if enabled {
-        accent.gamma_multiply(if hovered { 0.30 } else { 0.20 })
-    } else {
-        WELL
-    };
-    let border = if enabled {
-        accent.gamma_multiply(if hovered { 1.0 } else { 0.85 })
-    } else {
-        EDGE
-    };
-    p.rect_filled(rect, 3.0_f32, fill);
-    p.rect_stroke(rect, 3.0_f32, Stroke::new(1.0_f32, border), egui::StrokeKind::Inside);
-    p.galley(
-        pos2(rect.center().x - galley.size().x * 0.5, rect.center().y - galley.size().y * 0.5),
-        galley,
-        if enabled { TEXT } else { DIM },
-    );
-    resp
+    neon_control(ui, label, None, enabled, accent, height)
 }
 
 /// Multi-pass neon stroke: outer soft bloom, mid glow, bright core.
@@ -559,6 +555,15 @@ fn neon_slider(
     let (rect, resp) = ui.allocate_exact_size(vec2(width, 18.0), Sense::click_and_drag());
     let resp = resp.on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
     drag_param(ui, &resp, id_salt, param, resp.drag_delta().x, width, setter);
+
+    // A click without movement never triggers drag_param, so jump to the pointer here.
+    if resp.clicked() && !resp.double_clicked() && !resp.drag_stopped() {
+        let x = resp.interact_pointer_pos().map_or(rect.left(), |p| p.x);
+        let next = ((x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+        setter.begin_set_parameter(param);
+        setter.set_parameter_normalized(param, next);
+        setter.end_set_parameter(param);
+    }
 
     let norm = param.unmodulated_normalized_value().clamp(0.0, 1.0);
     let p = ui.painter();
@@ -2002,6 +2007,76 @@ mod tests {
         assert_eq!(str_kinds.iter().filter(|k| **k == "begin").count(), 1);
         let last_str = log.iter().rev().find(|c| c.1 == strength && c.0 == "set").unwrap().2;
         assert!((last_str - (p.ai_strength.default_normalized_value() + 20.0 / 100.0)).abs() < 0.02, "{last_str}");
+    }
+
+    #[test]
+    fn clicking_a_slider_jumps_to_the_pointer() {
+        let p = NeuralMasterParams::default();
+        let ctx = egui::Context::default();
+        style(&ctx);
+        let gui = StubGui::default();
+        let setter = ParamSetter::new(&gui);
+        let step = |events: Vec<egui::Event>| {
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(200.0, 200.0));
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            let mut rect = Rect::NOTHING;
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    rect = neon_slider(ui, "test-click", &p.target_lufs, AMBER, 100.0, &setter);
+                });
+            });
+            rect
+        };
+        step(vec![]);
+        let rect = step(vec![]);
+        let at = pos2(rect.left() + 25.0, rect.center().y);
+        let btn = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        step(vec![egui::Event::PointerMoved(at), btn(true)]);
+        step(vec![btn(false)]);
+
+        let log = gui.log.lock().unwrap();
+        let target = p.target_lufs.as_ptr();
+        let events: Vec<_> = log.iter().filter(|c| c.1 == target).collect();
+        assert_eq!(events.iter().map(|c| c.0).collect::<Vec<_>>(), vec!["begin", "set", "end"]);
+        assert!((events[1].2 - 0.25).abs() < 0.02, "{:?}", events[1]);
+    }
+
+    #[test]
+    fn applying_ai_bakes_in_the_target_trim() {
+        let p = NeuralMasterParams::default();
+        let t = Telemetry::default();
+        t.ai_output.store(3.0, Ordering::Relaxed);
+        t.target_trim_db.store(-4.0, Ordering::Relaxed);
+        let gui = StubGui::default();
+        let setter = ParamSetter::new(&gui);
+
+        apply_ai(&p, &t, &setter);
+
+        let log = gui.log.lock().unwrap();
+        let output = p.output_db.as_ptr();
+        let events: Vec<_> = log.iter().filter(|c| c.1 == output).collect();
+        assert_eq!(events.iter().map(|c| c.0).collect::<Vec<_>>(), vec!["begin", "set", "end"]);
+        assert!(
+            (events[1].2 - p.output_db.preview_normalized(-1.0)).abs() < 1e-6,
+            "{:?}",
+            events[1]
+        );
+        let strength = p.ai_strength.as_ptr();
+        assert_eq!(
+            log.iter()
+                .find(|c| c.1 == strength && c.0 == "set")
+                .map(|c| c.2),
+            Some(0.0)
+        );
     }
 
 }
