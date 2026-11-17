@@ -18,9 +18,14 @@ PAIR_DIR = os.path.join(HERE, "sonicmaster")
 OUT_CSV = os.path.join(HERE, "sonicmaster-labels.csv")
 FIT_BIN = os.path.join(ROOT, "target", "release", "neural-master-train")
 
-HEADER = ("loudness_db,crest_db,low_ratio,mid_ratio,high_ratio,dynamics_db,correlation,"
+HEADER = ("song,loudness_db,crest_db,low_ratio,mid_ratio,high_ratio,dynamics_db,correlation,"
           "peak_db,transient_density,centroid,target_lufs,"
           "input_db,low_db,mid_db,high_db,glue,width,output_db")
+
+
+def song_of(path: str) -> str:
+    """The SonicMaster file is <song>_deg<N>_in.wav; keep every degradation in one group."""
+    return os.path.basename(path).split("_deg")[0]
 
 
 def fit_one(in_path: str):
@@ -62,7 +67,7 @@ def main() -> None:
         f.write(HEADER + "\n")
         for path in inputs:
             if path in rows:
-                f.write(rows[path] + "\n")
+                f.write(f"{song_of(path)},{rows[path]}\n")
     print(f"wrote {len(rows)} rows to {OUT_CSV}", flush=True)
 
 

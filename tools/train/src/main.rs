@@ -286,34 +286,50 @@ fn array(name: &str, values: &[f32]) -> String {
 
 type Row = (Features, Settings);
 
+/// One labelled CSV row plus the optional song it came from. The song keeps every row of a
+/// track on the same side of the train/holdout split.
+#[derive(Clone)]
+struct Labelled {
+    group: Option<String>,
+    row: Row,
+}
+
 const FEATURE_HEADER: &str = "loudness_db,crest_db,low_ratio,mid_ratio,high_ratio,dynamics_db,correlation,peak_db,transient_density,centroid,target_lufs";
 const SETTING_HEADER: &str = "input_db,low_db,mid_db,high_db,glue,width,output_db";
 
 /// One CSV row: 11 measured features followed by 7 mastering settings chosen for that mix.
-fn parse_row(line: &str) -> Result<Row, String> {
-    let parts: Vec<&str> = line.trim().split(',').collect();
-    if parts.len() != N_FEATURES + N_SETTINGS {
+/// An optional leading `song` column is accepted so the holdout can be split by song.
+fn parse_row(line: &str) -> Result<Labelled, String> {
+    let parts: Vec<&str> = line.trim().split(',').map(str::trim).collect();
+    let (group, values) = if parts.len() == N_FEATURES + N_SETTINGS + 1 {
+        (Some(parts[0].to_string()), &parts[1..])
+    } else {
+        (None, &parts[..])
+    };
+    if values.len() != N_FEATURES + N_SETTINGS {
         return Err(format!(
-            "expected {} columns, found {}",
+            "expected {} or {} columns, found {}",
             N_FEATURES + N_SETTINGS,
+            N_FEATURES + N_SETTINGS + 1,
             parts.len()
         ));
     }
-    let mut values = [0.0f32; N_FEATURES + N_SETTINGS];
-    for (i, part) in parts.iter().enumerate() {
+    let mut raw = [0.0f32; N_FEATURES + N_SETTINGS];
+    let column_offset = if group.is_some() { 2 } else { 1 };
+    for (i, part) in values.iter().enumerate() {
         let value: f32 = part
             .trim()
             .parse()
-            .map_err(|_| format!("column {} is not a number: {part:?}", i + 1))?;
+            .map_err(|_| format!("column {} is not a number: {part:?}", i + column_offset))?;
         if !value.is_finite() {
-            return Err(format!("column {} is not finite", i + 1));
+            return Err(format!("column {} is not finite", i + column_offset));
         }
-        values[i] = value;
+        raw[i] = value;
     }
     let mut f_raw = [0.0f32; N_FEATURES];
-    f_raw.copy_from_slice(&values[..N_FEATURES]);
+    f_raw.copy_from_slice(&raw[..N_FEATURES]);
     let mut s_raw = [0.0f32; N_SETTINGS];
-    s_raw.copy_from_slice(&values[N_FEATURES..]);
+    s_raw.copy_from_slice(&raw[N_FEATURES..]);
     let mut settings = Settings {
         input_db: s_raw[0],
         low_db: s_raw[1],
@@ -324,20 +340,25 @@ fn parse_row(line: &str) -> Result<Row, String> {
         output_db: s_raw[6],
     };
     settings.clamp_to_ranges();
-    Ok((Features::from_array(f_raw), settings))
+    Ok(Labelled {
+        group,
+        row: (Features::from_array(f_raw), settings),
+    })
 }
 
-fn load_csv(path: &str) -> Result<Vec<Row>, String> {
+fn load_csv(path: &str) -> Result<Vec<Labelled>, String> {
     let text = fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
     let mut rows = Vec::new();
     for (index, line) in text.lines().enumerate() {
         let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("loudness_db") {
+        if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        rows.push(
-            parse_row(trimmed).map_err(|e| format!("{path}:{}: {e}", index + 1))?,
-        );
+        let first = trimmed.split(',').next().unwrap_or("").trim();
+        if first.eq_ignore_ascii_case("loudness_db") || first.eq_ignore_ascii_case("song") {
+            continue;
+        }
+        rows.push(parse_row(trimmed).map_err(|e| format!("{path}:{}: {e}", index + 1))?);
     }
     if rows.len() < 16 {
         return Err(format!(
@@ -346,6 +367,78 @@ fn load_csv(path: &str) -> Result<Vec<Row>, String> {
         ));
     }
     Ok(rows)
+}
+
+/// Deterministic Fisher-Yates shuffle.
+impl Rng {
+    fn shuffle<T>(&mut self, items: &mut [T]) {
+        for i in (1..items.len()).rev() {
+            let j = (self.next() * (i + 1) as f32) as usize;
+            items.swap(i, j.min(i));
+        }
+    }
+}
+
+fn row_key(row: &Labelled, index: usize) -> String {
+    row.group.clone().unwrap_or_else(|| format!("#{index}"))
+}
+
+/// Split rows 4:1 for training and holdout. When a `song` column is present, whole songs go
+/// to one side; otherwise rows are shuffled and split, so the split is at least deterministic
+/// instead of following file order.
+fn split_rows(rows: &[Labelled]) -> (Vec<Labelled>, Vec<Labelled>) {
+    let grouped = rows.iter().any(|r| r.group.is_some());
+    let mut keys: Vec<String> = Vec::new();
+    for (i, row) in rows.iter().enumerate() {
+        let key = row_key(row, i);
+        if !keys.contains(&key) {
+            keys.push(key);
+        }
+    }
+
+    if grouped && keys.len() >= 2 {
+        let mut rng = Rng(HOLDOUT_SEED);
+        rng.shuffle(&mut keys);
+        let target = (rows.len() / 5).max(1);
+        let mut holdout_keys = std::collections::HashSet::new();
+        let mut count = 0;
+        for key in &keys {
+            if count >= target {
+                break;
+            }
+            count += rows
+                .iter()
+                .enumerate()
+                .filter(|(i, r)| row_key(r, *i) == *key)
+                .count();
+            holdout_keys.insert(key.clone());
+        }
+        let mut train = Vec::new();
+        let mut holdout = Vec::new();
+        for (i, row) in rows.iter().enumerate() {
+            if holdout_keys.contains(&row_key(row, i)) {
+                holdout.push(row.clone());
+            } else {
+                train.push(row.clone());
+            }
+        }
+        (train, holdout)
+    } else {
+        let mut indices: Vec<usize> = (0..rows.len()).collect();
+        let mut rng = Rng(HOLDOUT_SEED);
+        rng.shuffle(&mut indices);
+        let split = rows.len() * 4 / 5;
+        let mut train = Vec::with_capacity(split);
+        let mut holdout = Vec::with_capacity(rows.len() - split);
+        for (rank, &i) in indices.iter().enumerate() {
+            if rank < split {
+                train.push(rows[i].clone());
+            } else {
+                holdout.push(rows[i].clone());
+            }
+        }
+        (train, holdout)
+    }
 }
 
 struct Wav {
@@ -364,6 +457,7 @@ fn le_u32(b: &[u8], o: usize) -> u32 {
 }
 
 /// Minimal RIFF/WAVE reader: PCM 8/16/24/32-bit and 32-bit IEEE float, mono or stereo.
+/// WAVE_FORMAT_EXTENSIBLE is accepted by reading the sub-format GUID's first two bytes.
 fn read_wav(path: &str) -> Result<Wav, String> {
     let b = fs::read(path).map_err(|e| format!("{path}: {e}"))?;
     if b.len() < 44 || &b[0..4] != b"RIFF" || &b[8..12] != b"WAVE" {
@@ -378,8 +472,13 @@ fn read_wav(path: &str) -> Result<Wav, String> {
         let start = offset + 8;
         let end = (start + size).min(b.len());
         if id == b"fmt " && end >= start + 16 {
+            let mut tag = le_u16(&b, start);
+            // WAVE_FORMAT_EXTENSIBLE: the real format is the first two bytes of the GUID.
+            if tag == 0xFFFE && end >= start + 26 {
+                tag = le_u16(&b, start + 24);
+            }
             fmt = Some((
-                le_u16(&b, start),
+                tag,
                 le_u16(&b, start + 2),
                 le_u32(&b, start + 4),
                 le_u16(&b, start + 14),
@@ -615,11 +714,13 @@ fn fit_command(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn evaluate_rows(net: &Net, rows: &[Row]) -> ([f32; N_SETTINGS], [f32; N_SETTINGS], f32) {    let mut mae = [0.0f32; N_SETTINGS];
+fn evaluate_rows(net: &Net, rows: &[Labelled]) -> ([f32; N_SETTINGS], [f32; N_SETTINGS], f32) {
+    let mut mae = [0.0f32; N_SETTINGS];
     let mut max_err = [0.0f32; N_SETTINGS];
     let mut mse = 0.0f32;
     let count = rows.len().max(1);
-    for (features, expected) in rows {
+    for labelled in rows {
+        let (features, expected) = labelled.row;
         let (_, _, y) = net.forward(&features.normalized());
         let expected_n = expected.normalized();
         let predicted = Settings::from_normalized(&y.map(|v| v.clamp(-1.0, 1.0)));
@@ -830,6 +931,333 @@ fn render_command(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// Random degradation and the settings that undo it. Only the invertible stages are used:
+/// input gain and width cancel exactly, EQ approximately (the parallel one-pole bands are not
+/// exactly invertible by negated gains), and glue stays 0 because it cannot be undone. The
+/// attenuation keeps the limiter out, so the pair stays linear.
+fn synth_settings(rng: &mut Rng, peak_db: f32) -> (Settings, Settings) {
+    let min_att = (peak_db + 6.0).clamp(1.0, 12.0);
+    let att = min_att + rng.next() * (12.0 - min_att).max(0.0);
+    let eq = [0, 1, 2].map(|_| (rng.next() * 2.0 - 1.0) * 2.0);
+    let width = 0.77 + rng.next() * 0.23;
+    let degradation = Settings {
+        input_db: -att,
+        low_db: eq[0],
+        mid_db: eq[1],
+        high_db: eq[2],
+        glue: 0.0,
+        width,
+        output_db: 0.0,
+    };
+    let label = Settings {
+        input_db: att,
+        low_db: -eq[0],
+        mid_db: -eq[1],
+        high_db: -eq[2],
+        glue: 0.0,
+        width: (1.0 / width).clamp(0.7, 1.3),
+        output_db: 0.0,
+    };
+    (degradation, label)
+}
+
+fn analyze_frames(frames: &[[f32; 2]], sample_rate: f32) -> Features {
+    let mut analyzer = Analyzer::new(sample_rate);
+    for frame in frames {
+        analyzer.process_sample(frame[0], frame[1]);
+    }
+    analyzer.snapshot()
+}
+
+/// `synth <in.wav> <out.wav> [--seed N] [--group NAME] [--target LUFS]`
+///
+/// Writes a degraded copy of a source master and prints the CSV row that teaches the model to
+/// undo the degradation. Use it to grow a training set without new labelled audio.
+fn synth_command(args: &[String]) -> Result<(), String> {
+    if args.len() < 2 {
+        return Err(
+            "usage: neural-master-train synth <in.wav> <out.wav> [--seed N] [--group NAME] [--target LUFS]"
+                .into(),
+        );
+    }
+    let (input_path, output_path) = (&args[0], &args[1]);
+    let mut seed = SEED;
+    let mut group = std::path::Path::new(output_path)
+        .file_stem()
+        .map_or_else(|| "synth".to_string(), |s| s.to_string_lossy().into_owned());
+    let mut target_arg = None;
+    let mut index = 2;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--seed" => {
+                index += 1;
+                seed = args
+                    .get(index)
+                    .and_then(|s| s.parse().ok())
+                    .ok_or("--seed needs a number")?;
+            }
+            "--group" => {
+                index += 1;
+                group = args.get(index).cloned().ok_or("--group needs a name")?;
+            }
+            "--target" => {
+                index += 1;
+                target_arg = Some(
+                    args.get(index)
+                        .and_then(|s| s.parse::<f32>().ok())
+                        .ok_or("--target needs a number")?,
+                );
+            }
+            other => return Err(format!("unknown argument {other:?}")),
+        }
+        index += 1;
+    }
+
+    let wav = read_wav(input_path)?;
+    let frames = stereo_frames(&wav);
+    let peak_db = peak_db(&frames);
+    if peak_db <= -139.0 {
+        return Err(format!("{input_path}: input is silent"));
+    }
+    let source = analyze_frames(&frames, wav.sample_rate);
+    let target = target_arg.unwrap_or_else(|| source.loudness_db.clamp(-24.0, -8.0));
+
+    let mut rng = Rng(seed);
+    let (degradation, label) = synth_settings(&mut rng, peak_db);
+
+    let mut chain = MasteringChain::new(wav.sample_rate);
+    chain.set_target(to_chain_params(&degradation));
+    chain.reset();
+    let degraded: Vec<[f32; 2]> = frames
+        .iter()
+        .map(|f| {
+            let (l, r) = chain.process(f[0], f[1]);
+            [l, r]
+        })
+        .collect();
+    write_wav(output_path, &degraded, wav.sample_rate)?;
+
+    let mut features = analyze_frames(&degraded, wav.sample_rate);
+    features.target_lufs = target;
+    let group = group.replace(',', "_");
+    let values: Vec<String> = features
+        .as_array()
+        .iter()
+        .chain(label.as_array().iter())
+        .map(|v| format!("{v:.6}"))
+        .collect();
+    println!("song,{FEATURE_HEADER},{SETTING_HEADER}");
+    println!("{group},{}", values.join(","));
+    eprintln!(
+        "degradation: input {:+.1} dB, EQ {:+.1}/{:+.1}/{:+.1} dB, width {:.3} -> label restores \
+         input {:+.1} dB, width {:.3}; glue 0 (not invertible), limiter kept out by headroom",
+        degradation.input_db,
+        degradation.low_db,
+        degradation.mid_db,
+        degradation.high_db,
+        degradation.width,
+        label.input_db,
+        label.width
+    );
+    Ok(())
+}
+
+fn stats_command(path: &str) -> Result<(), String> {
+    let rows = load_csv(path)?;
+    let (train, holdout) = split_rows(&rows);
+    let songs: std::collections::HashSet<&str> =
+        rows.iter().filter_map(|r| r.group.as_deref()).collect();
+    let mut leaked = 0;
+    for row in &holdout {
+        if let Some(group) = row.group.as_deref() {
+            if train.iter().any(|r| r.group.as_deref() == Some(group)) {
+                leaked += 1;
+            }
+        }
+    }
+    println!(
+        "rows {} / songs {} / train {} / holdout {} / leaked rows {}",
+        rows.len(),
+        songs.len(),
+        train.len(),
+        holdout.len(),
+        leaked
+    );
+    if leaked == 0 && !songs.is_empty() {
+        println!("no song crosses the split");
+    }
+    Ok(())
+}
+
+/// One pair's loudness, peak and band-balance comparison.
+struct Comparison {
+    lufs: [f32; 2],
+    crest: [f32; 2],
+    peak: [f32; 2],
+    low: [f32; 2],
+    mid: [f32; 2],
+    high: [f32; 2],
+    correlation: [f32; 2],
+    band_distance: f32,
+}
+
+fn compare_files(a_path: &str, b_path: &str) -> Result<Comparison, String> {
+    let (a, b) = (read_wav(a_path)?, read_wav(b_path)?);
+    let (fa, fb) = (stereo_frames(&a), stereo_frames(&b));
+    let (xa, xb) = (
+        analyze_frames(&fa, a.sample_rate),
+        analyze_frames(&fb, b.sample_rate),
+    );
+    let band_distance = ((xa.low_ratio - xb.low_ratio).powi(2)
+        + (xa.mid_ratio - xb.mid_ratio).powi(2)
+        + (xa.high_ratio - xb.high_ratio).powi(2))
+    .sqrt();
+    Ok(Comparison {
+        lufs: [
+            integrated_lufs(&fa, a.sample_rate),
+            integrated_lufs(&fb, b.sample_rate),
+        ],
+        crest: [xa.crest_db, xb.crest_db],
+        peak: [peak_db(&fa), peak_db(&fb)],
+        low: [xa.low_ratio, xb.low_ratio],
+        mid: [xa.mid_ratio, xb.mid_ratio],
+        high: [xa.high_ratio, xb.high_ratio],
+        correlation: [xa.correlation, xb.correlation],
+        band_distance,
+    })
+}
+
+/// `compare <a.wav> <b.wav>`: loudness, crest, peak and band balance side by side. Used to
+/// judge the plugin's output against an external master (for example the Ozone reference set).
+fn compare_command(args: &[String]) -> Result<(), String> {
+    if args.len() < 2 {
+        return Err("usage: neural-master-train compare <a.wav> <b.wav>".into());
+    }
+    let c = compare_files(&args[0], &args[1])?;
+    println!("metric,a,b,diff");
+    println!(
+        "integrated_lufs,{:.2},{:.2},{:.2}",
+        c.lufs[0],
+        c.lufs[1],
+        c.lufs[1] - c.lufs[0]
+    );
+    println!(
+        "crest_db,{:.2},{:.2},{:.2}",
+        c.crest[0],
+        c.crest[1],
+        c.crest[1] - c.crest[0]
+    );
+    println!(
+        "peak_dbfs,{:.2},{:.2},{:.2}",
+        c.peak[0],
+        c.peak[1],
+        c.peak[1] - c.peak[0]
+    );
+    println!(
+        "low_ratio,{:.3},{:.3},{:.3}",
+        c.low[0],
+        c.low[1],
+        c.low[1] - c.low[0]
+    );
+    println!(
+        "mid_ratio,{:.3},{:.3},{:.3}",
+        c.mid[0],
+        c.mid[1],
+        c.mid[1] - c.mid[0]
+    );
+    println!(
+        "high_ratio,{:.3},{:.3},{:.3}",
+        c.high[0],
+        c.high[1],
+        c.high[1] - c.high[0]
+    );
+    println!(
+        "correlation,{:.3},{:.3},{:.3}",
+        c.correlation[0],
+        c.correlation[1],
+        c.correlation[1] - c.correlation[0]
+    );
+    println!("band_distance,,,{:.4}", c.band_distance);
+    Ok(())
+}
+
+/// `compare-set <in-dir> <out-dir> [--out report.csv]`: one comparison row per matching WAV.
+fn compare_set_command(args: &[String]) -> Result<(), String> {
+    let mut out_path = None;
+    let mut dirs = Vec::new();
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--out" => {
+                index += 1;
+                out_path = Some(args.get(index).cloned().ok_or("--out needs a path")?);
+            }
+            other => dirs.push(other.to_string()),
+        }
+        index += 1;
+    }
+    if dirs.len() != 2 {
+        return Err(
+            "usage: neural-master-train compare-set <in-dir> <out-dir> [--out report.csv]".into(),
+        );
+    }
+    let mut names: Vec<String> = fs::read_dir(&dirs[0])
+        .map_err(|e| format!("{}: {e}", dirs[0]))?
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            name.to_ascii_lowercase().ends_with(".wav").then_some(name)
+        })
+        .collect();
+    names.sort();
+
+    let mut rows = vec![
+        "file,lufs_in,lufs_ref,lufs_diff,peak_in,peak_ref,peak_diff,band_distance".to_string(),
+    ];
+    let (mut pairs, mut lufs_sum, mut band_sum) = (0usize, 0.0f32, 0.0f32);
+    for name in names {
+        let reference = format!("{}/{name}", dirs[1]);
+        if !std::path::Path::new(&reference).exists() {
+            eprintln!("skip {name}: no reference file");
+            continue;
+        }
+        match compare_files(&format!("{}/{name}", dirs[0]), &reference) {
+            Ok(c) => {
+                pairs += 1;
+                lufs_sum += (c.lufs[1] - c.lufs[0]).abs();
+                band_sum += c.band_distance;
+                rows.push(format!(
+                    "{name},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.4}",
+                    c.lufs[0],
+                    c.lufs[1],
+                    c.lufs[1] - c.lufs[0],
+                    c.peak[0],
+                    c.peak[1],
+                    c.peak[1] - c.peak[0],
+                    c.band_distance
+                ));
+            }
+            Err(e) => eprintln!("skip {name}: {e}"),
+        }
+    }
+    let text = rows.join("\n") + "\n";
+    match out_path {
+        Some(path) => {
+            fs::write(&path, text).map_err(|e| format!("{path}: {e}"))?;
+            println!("wrote {path}");
+        }
+        None => print!("{text}"),
+    }
+    if pairs > 0 {
+        eprintln!(
+            "{pairs} pairs: mean |LUFS diff| {:.2} dB, mean band distance {:.4}",
+            lufs_sum / pairs as f32,
+            band_sum / pairs as f32
+        );
+    }
+    Ok(())
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("features") {
@@ -870,7 +1298,41 @@ fn main() {
         return;
     }
 
+    if args.first().map(String::as_str) == Some("compare-set") {
+        if let Err(e) = compare_set_command(&args[1..]) {
+            eprintln!("error: {e}");
+            process::exit(1);
+        }
+        return;
+    }
+    if args.first().map(String::as_str) == Some("compare") {
+        if let Err(e) = compare_command(&args[1..]) {
+            eprintln!("error: {e}");
+            process::exit(1);
+        }
+        return;
+    }
+    if args.first().map(String::as_str) == Some("stats") {
+        if args.len() < 2 {
+            eprintln!("usage: neural-master-train stats <labels.csv>");
+            process::exit(2);
+        }
+        if let Err(e) = stats_command(&args[1]) {
+            eprintln!("error: {e}");
+            process::exit(1);
+        }
+        return;
+    }
+    if args.first().map(String::as_str) == Some("synth") {
+        if let Err(e) = synth_command(&args[1..]) {
+            eprintln!("error: {e}");
+            process::exit(1);
+        }
+        return;
+    }
+
     let mut data_path: Option<String> = None;
+    let mut eval_only = false;
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
@@ -882,31 +1344,44 @@ fn main() {
                     process::exit(2);
                 }
             }
+            "--eval-only" => eval_only = true,
             other => {
-                eprintln!("unknown argument {other:?}; usage: neural-master-train [--data labels.csv]");
+                eprintln!(
+                    "unknown argument {other:?}; usage: neural-master-train [--data labels.csv] [--eval-only]"
+                );
                 process::exit(2);
             }
         }
         index += 1;
     }
 
-    let labelled: Option<Vec<Row>> = data_path.as_ref().map(|path| {
+    let labelled: Option<Vec<Labelled>> = data_path.as_ref().map(|path| {
         load_csv(path).unwrap_or_else(|e| {
             eprintln!("error: {e}");
             process::exit(1);
         })
     });
-    let (train_rows, holdout_rows): (Vec<Row>, Vec<Row>) = match &labelled {
+    let (train_rows, holdout_rows): (Vec<Labelled>, Vec<Labelled>) = match &labelled {
         Some(rows) => {
-            let split = rows.len() * 4 / 5;
+            let (train, holdout) = split_rows(rows);
+            let songs = rows
+                .iter()
+                .filter_map(|r| r.group.as_deref())
+                .collect::<std::collections::HashSet<_>>()
+                .len();
             println!(
-                "Real-data mode: {} labelled rows from {} ({} train / {} holdout)",
+                "Real-data mode: {} labelled rows from {} ({} train / {} holdout{})",
                 rows.len(),
                 data_path.as_deref().unwrap_or("?"),
-                split,
-                rows.len() - split
+                train.len(),
+                holdout.len(),
+                if songs > 0 {
+                    format!(", {songs} songs split by group")
+                } else {
+                    String::new()
+                }
             );
-            (rows[..split].to_vec(), rows[split..].to_vec())
+            (train, holdout)
         }
         None => (Vec::new(), Vec::new()),
     };
@@ -929,7 +1404,7 @@ fn main() {
             } else {
                 let idx = ((train_rng.next() * train_rows.len() as f32) as usize)
                     .min(train_rows.len() - 1);
-                train_rows[idx]
+                train_rows[idx].row
             };
             let x = f.normalized();
             let target = target_settings.normalized();
@@ -947,8 +1422,19 @@ fn main() {
     } else {
         evaluate_rows(&net, &holdout_rows)
     };
+    let holdout_songs = holdout_rows
+        .iter()
+        .filter_map(|r| r.group.as_deref())
+        .collect::<std::collections::HashSet<_>>()
+        .len();
     let holdout_label = if holdout_rows.is_empty() {
         "8,192 unseen synthetic mixes".to_string()
+    } else if holdout_songs > 0 {
+        format!(
+            "{} held-out labelled rows from {} songs",
+            holdout_rows.len(),
+            holdout_songs
+        )
     } else {
         format!("{} held-out labelled rows", holdout_rows.len())
     };
@@ -962,6 +1448,10 @@ fn main() {
             "  {:<10} MAE {:>7.4} {:>3}   max {:>7.4}",
             names[i], mae[i], units[i], max_err[i]
         );
+    }
+    if eval_only {
+        println!("\n--eval-only: weights and model report were not written.");
+        return;
     }
 
     let provenance = match &data_path {
@@ -1064,5 +1554,84 @@ mod tests {
         );
         let lufs = integrated_lufs(&frames, 48_000.0);
         assert!((-31.0..-28.0).contains(&lufs), "{lufs}");
+    }
+
+    fn csv_line(group: Option<&str>) -> String {
+        let mut values = [0.0f32; N_FEATURES + N_SETTINGS];
+        values[N_FEATURES + 5] = 1.0; // width
+        let body = values
+            .iter()
+            .map(|v| format!("{v:.6}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        match group {
+            Some(name) => format!("{name},{body}"),
+            None => body,
+        }
+    }
+
+    #[test]
+    fn parses_optional_song_column() {
+        let plain = parse_row(&csv_line(None)).unwrap();
+        assert_eq!(plain.group, None);
+        assert_eq!(plain.row.0, Features::from_array([0.0; N_FEATURES]));
+
+        let grouped = parse_row(&csv_line(Some("song-a"))).unwrap();
+        assert_eq!(grouped.group.as_deref(), Some("song-a"));
+        assert_eq!(grouped.row.1.width, 1.0);
+
+        assert!(parse_row(&format!("song-a,{}", csv_line(None))).is_ok());
+        assert!(parse_row("song-a,1,2,3").is_err());
+    }
+
+    #[test]
+    fn holdout_split_keeps_every_song_on_one_side() {
+        let rows: Vec<Labelled> = (0..5)
+            .flat_map(|song| {
+                (0..4).map(move |_| Labelled {
+                    group: Some(format!("song-{song}")),
+                    row: (Features::default(), Settings::default()),
+                })
+            })
+            .collect();
+        let (train, holdout) = split_rows(&rows);
+        assert_eq!(train.len() + holdout.len(), rows.len());
+        assert!(!train.is_empty() && !holdout.is_empty());
+        for song in 0..5 {
+            let name = format!("song-{song}");
+            let in_train = train.iter().any(|r| r.group.as_deref() == Some(&name));
+            let in_holdout = holdout.iter().any(|r| r.group.as_deref() == Some(&name));
+            assert!(in_train != in_holdout, "{name} leaked across the split");
+        }
+    }
+
+    #[test]
+    fn ungrouped_rows_are_shuffled_before_the_split() {
+        let rows: Vec<Labelled> = (0..20)
+            .map(|_| Labelled {
+                group: None,
+                row: (Features::default(), Settings::default()),
+            })
+            .collect();
+        let (train, holdout) = split_rows(&rows);
+        assert_eq!(train.len(), 16);
+        assert_eq!(holdout.len(), 4);
+    }
+
+    #[test]
+    fn synth_labels_undo_the_invertible_stages() {
+        let mut rng = Rng(SEED);
+        for _ in 0..64 {
+            let (degradation, label) = synth_settings(&mut rng, -0.2);
+            assert!(degradation.input_db + label.input_db < 1e-5);
+            assert!(degradation.low_db + label.low_db < 1e-5);
+            assert!(degradation.mid_db + label.mid_db < 1e-5);
+            assert!(degradation.high_db + label.high_db < 1e-5);
+            assert!((degradation.width * label.width - 1.0).abs() < 0.01);
+            assert_eq!(degradation.glue, 0.0);
+            assert!(label.input_db >= 1.0 && label.input_db <= 12.0);
+            assert!(label.width >= 0.7 && label.width <= 1.3);
+            assert!(label.low_db.abs() <= 2.0 && label.high_db.abs() <= 2.0);
+        }
     }
 }
