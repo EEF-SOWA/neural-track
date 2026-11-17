@@ -564,12 +564,14 @@ impl Plugin for NeuralMaster {
             self.dry_idx = (self.dry_idx + 1) % LOOKAHEAD_SAMPLES;
             // Both paths are measured before any trim and before the bypass mix.
             let (gain_dry, gain_wet) = self.matcher.process((l, r), (wet_l, wet_r), match_on);
-            self.true_peak = self.true_peak.max(self.chain.true_peak() * gain_wet);
             self.bypass_mix += self.bypass_coeff * (bypass_target - self.bypass_mix);
             let mix = self.bypass_mix;
             left[i] = l * gain_dry * (1.0 - mix) + wet_l * gain_wet * mix;
             right[i] = r * gain_dry * (1.0 - mix) + wet_r * gain_wet * mix;
-            self.peak_out = self.peak_out.max(left[i].abs().max(right[i].abs()));
+            let out_peak = left[i].abs().max(right[i].abs());
+            self.peak_out = self.peak_out.max(out_peak);
+            // The true peak is never below the sample peak, which also covers the dry path in bypass.
+            self.true_peak = self.true_peak.max(self.chain.true_peak() * gain_wet * mix).max(out_peak);
             if editor_open {
                 self.telemetry.scope_push(left[i], right[i]);
             }

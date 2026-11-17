@@ -80,7 +80,7 @@ pub struct Features {
     pub correlation: f32,
     /// Sample peak in dBFS.
     pub peak_db: f32,
-    /// Fraction of samples exceeding the short-term RMS envelope by 1.5x.
+    /// Fraction of samples exceeding the short-term RMS envelope by 1.8x.
     pub transient_density: f32,
     /// Coarse spectral centroid on a 0..1 log-frequency scale.
     pub centroid: f32,

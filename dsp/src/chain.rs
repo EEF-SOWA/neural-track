@@ -442,7 +442,12 @@ impl MasteringChain {
         // 2. Keep the band-split state warm even when bypassed, so re-engaging does not click.
         let (low_l, mid_l, high_l) = self.split(l, true);
         let (low_r, mid_r, high_r) = self.split(r, false);
-        let unity = !self.always_limit && self.target.is_unity() && self.cur.is_unity();
+        // Wait for the limiter to release first, or dropping to the wire steps the gain up.
+        // 0.999, not 1.0: the f32 one-pole release stalls just short of unity.
+        let unity = !self.always_limit
+            && self.target.is_unity()
+            && self.cur.is_unity()
+            && self.lim_gain > 0.999;
         let (out_l, out_r) = if unity {
             (l, r)
         } else {
@@ -860,6 +865,25 @@ mod tests {
             tp_out <= db_to_gain(-3.0) * 1.0001 && tp_out > 0.5,
             "output {tp_out}"
         );
+    }
+
+    /// Returning to unity while limiting must not jump straight to the unlimited wire.
+    #[test]
+    fn returning_to_unity_waits_for_the_limiter_to_release() {
+        let mut c = MasteringChain::new(48_000.0);
+        engaged(&mut c, ChainParams { low_db: 0.5, ..ChainParams::default() });
+        let mut prev = 0.0f32;
+        for i in 0..48_000 {
+            if i == 8_000 {
+                c.set_target(ChainParams::default());
+            }
+            let s = 1.5 * (TAU * 100.0 * i as f32 / 48_000.0).sin();
+            let (l, _) = c.process(s, s);
+            if i > LOOKAHEAD_SAMPLES + 1 {
+                assert!((l - prev).abs() < 0.05, "step {i}: {prev} -> {l}");
+            }
+            prev = l;
+        }
     }
 
     #[test]

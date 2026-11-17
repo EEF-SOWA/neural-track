@@ -379,40 +379,24 @@ impl Analyzer {
         };
 
         let band_sum = self.e_low + self.e_mid + self.e_high + EPS;
-        let f = Features {
-            loudness_db: loudness.clamp(-60.0, 6.0),
-            crest_db: (20.0 * ((self.peak + 1e-9) / (self.e_long.sqrt() + 1e-9)).log10())
-                .clamp(0.0, 30.0),
-            low_ratio: self.e_low / band_sum,
-            mid_ratio: self.e_mid / band_sum,
-            high_ratio: self.e_high / band_sum,
-            dynamics_db: (10.0 * ((self.e_short + EPS) / (self.e_long + EPS)).log10())
-                .clamp(-6.0, 12.0),
-            correlation: (self.e_lr / (self.e_l2 * self.e_r2 + EPS).sqrt()).clamp(-1.0, 1.0),
-            peak_db: (20.0 * (self.peak + 1e-9).log10()).clamp(-60.0, 6.0),
-            transient_density: self.transient_density,
-            centroid: (0.15 * self.e_low + 0.50 * self.e_mid + 0.85 * self.e_high) / band_sum,
-            target_lufs: -14.0,
-        };
-
-        let raw = f.as_array();
-        let mut clamped = raw;
-        for i in 0..raw.len() {
-            clamped[i] = raw[i].clamp(FEATURE_MIN[i], FEATURE_MAX[i]);
-        }
-        Features {
-            loudness_db: clamped[0],
-            crest_db: clamped[1],
-            low_ratio: clamped[2],
-            mid_ratio: clamped[3],
-            high_ratio: clamped[4],
-            dynamics_db: clamped[5],
-            correlation: clamped[6],
-            peak_db: clamped[7],
-            transient_density: clamped[8],
-            centroid: clamped[9],
-            target_lufs: clamped[10],
-        }
+        Features::from_array(
+            Features {
+                loudness_db: loudness.clamp(-60.0, 6.0),
+                crest_db: (20.0 * ((self.peak + 1e-9) / (self.e_long.sqrt() + 1e-9)).log10())
+                    .clamp(0.0, 30.0),
+                low_ratio: self.e_low / band_sum,
+                mid_ratio: self.e_mid / band_sum,
+                high_ratio: self.e_high / band_sum,
+                dynamics_db: (10.0 * ((self.e_short + EPS) / (self.e_long + EPS)).log10())
+                    .clamp(-6.0, 12.0),
+                correlation: (self.e_lr / (self.e_l2 * self.e_r2 + EPS).sqrt()).clamp(-1.0, 1.0),
+                peak_db: (20.0 * (self.peak + 1e-9).log10()).clamp(-60.0, 6.0),
+                transient_density: self.transient_density,
+                centroid: (0.15 * self.e_low + 0.50 * self.e_mid + 0.85 * self.e_high) / band_sum,
+                target_lufs: -14.0,
+            }
+            .as_array(),
+        )
     }
 }
 
