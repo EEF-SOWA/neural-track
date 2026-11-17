@@ -305,7 +305,7 @@ pub fn decode_reference(text: &str) -> Option<(String, [f32; N_BANDS])> {
 
 #[derive(Params)]
 pub struct NeuralMasterParams {
-    #[persist = "editor-state-v2"]
+    #[persist = "editor-state-v3"]
     pub editor_state: Arc<EguiState>,
 
     #[id = "input"]
@@ -366,7 +366,7 @@ fn db_param(name: &'static str, min: f32, max: f32, default: f32) -> FloatParam 
 impl Default for NeuralMasterParams {
     fn default() -> Self {
         Self {
-            editor_state: EguiState::from_size(900, 700),
+            editor_state: EguiState::from_size(900, 760),
             input_db: db_param("Input", -24.0, 24.0, 0.0),
             low_db: db_param("Low shelf", -12.0, 12.0, 0.0),
             mid_db: db_param("Mid", -12.0, 12.0, 0.0),

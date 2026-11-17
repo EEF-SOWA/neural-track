@@ -84,7 +84,19 @@ Swap in weights trained on real mastered material by keeping the same six consta
 | `ai_assist` | Enable AI blending | on/off | on |
 | `ai_strength` | Manual ↔ AI crossfade | 0..100% | 80 |
 | `target_lufs` | Loudness target | -24..-8 | -14 |
-| `ai_hold` | Learn 10 s, then hold the AI suggestion | on/off | off |
+| `ai_hold` | Learn 10 s of the loudest passage, then hold the AI suggestion | on/off | off |
+
+The **DELIVERY** panel in the rail has three factory presets that set only what the model does not
+decide — loudness target, ceiling, `ai_strength`, `glue` and `width`:
+
+| Preset | Target | Ceiling | Glue | Width |
+|---|---|---|---|---|
+| STREAM | -14 LUFS | -1.0 dBTP | 35% | 1.00x |
+| CLUB | -9 LUFS | -0.3 dBTP | 60% | 1.15x |
+| GENTLE | -16 LUFS | -1.5 dBTP | 10% | 1.00x |
+
+They go through the parameter setter, so the host sees the change and can undo or automate it.
+Input gain, EQ and output trim are left alone: the model and the level loop own those.
 | `bypass` | 10 ms crossfaded bypass | on/off | off |
 | `gain_match` | A/B loudness match (see below) | on/off | off |
 | `ref_match` | Match a ten-band tone target — a dropped reference master, or the built-in curve (see below) | on/off | off |

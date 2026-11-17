@@ -31,7 +31,7 @@ const AMBER: Color32 = Color32::from_rgb(0xff, 0xb8, 0x4d);
 const YELLOW: Color32 = Color32::from_rgb(0xf7, 0xd1, 0x54);
 const CRIMSON: Color32 = Color32::from_rgb(0xff, 0x38, 0x64);
 
-const RAIL_W: f32 = 168.0;
+const RAIL_W: f32 = 178.0;
 const METER_H: f32 = 280.0;
 const MODULE_H: f32 = 112.0;
 const HIST_H: f32 = 60.0;
@@ -1005,6 +1005,57 @@ fn apply_ai(p: &NeuralMasterParams, t: &Telemetry, setter: &ParamSetter<'_>) {
     set(&p.ai_strength, 0.0);
 }
 
+/// A delivery starting point. Presets only touch what the model does not decide: the loudness
+/// target, the ceiling, and how hard the chain and the imager work.
+struct FactoryPreset {
+    name: &'static str,
+    target_lufs: f32,
+    ceiling_db: f32,
+    ai_strength: f32,
+    glue: f32,
+    width: f32,
+}
+
+const FACTORY_PRESETS: [FactoryPreset; 3] = [
+    FactoryPreset {
+        name: "STREAM",
+        target_lufs: -14.0,
+        ceiling_db: -1.0,
+        ai_strength: 0.8,
+        glue: 0.35,
+        width: 1.0,
+    },
+    FactoryPreset {
+        name: "CLUB",
+        target_lufs: -9.0,
+        ceiling_db: -0.3,
+        ai_strength: 0.85,
+        glue: 0.6,
+        width: 1.15,
+    },
+    FactoryPreset {
+        name: "GENTLE",
+        target_lufs: -16.0,
+        ceiling_db: -1.5,
+        ai_strength: 0.5,
+        glue: 0.1,
+        width: 1.0,
+    },
+];
+
+fn apply_preset(p: &NeuralMasterParams, preset: &FactoryPreset, setter: &ParamSetter<'_>) {
+    let set = |param: &FloatParam, value: f32| {
+        setter.begin_set_parameter(param);
+        setter.set_parameter(param, value);
+        setter.end_set_parameter(param);
+    };
+    set(&p.target_lufs, preset.target_lufs);
+    set(&p.ceiling_db, preset.ceiling_db);
+    set(&p.ai_strength, preset.ai_strength);
+    set(&p.glue, preset.glue);
+    set(&p.width, preset.width);
+}
+
 const REF_STATUS_ID: &str = "reference-status";
 
 struct ReferenceWav {
@@ -1462,7 +1513,13 @@ fn oled_metric(ui: &mut Ui, label: &str, value: String, color: Color32, alert: O
     );
 }
 
-fn rail(ui: &mut Ui, p: &NeuralMasterParams, t: &Telemetry, m: &Meters) {
+fn rail(
+    ui: &mut Ui,
+    p: &NeuralMasterParams,
+    t: &Telemetry,
+    m: &Meters,
+    setter: &ParamSetter<'_>,
+) {
     let tp_db = amp_db(load(&t.true_peak));
     let over = tp_db > p.ceiling_db.value() + 0.1;
 
@@ -1534,6 +1591,29 @@ fn rail(ui: &mut Ui, p: &NeuralMasterParams, t: &Telemetry, m: &Meters) {
             TEXT,
             None,
         );
+    });
+
+    ui.add_space(4.0);
+    panel(ui, "DELIVERY", Some(VIOLET), |ui| {
+        ui.set_width(RAIL_W - 20.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing = vec2(3.0, 3.0);
+            for preset in &FACTORY_PRESETS {
+                let hint = format!(
+                    "{:.0} LUFS · {:.1} dBTP ceiling · glue {:.0}% · width {:.2}x",
+                    preset.target_lufs,
+                    preset.ceiling_db,
+                    preset.glue * 100.0,
+                    preset.width
+                );
+                if neon_button(ui, preset.name, false, VIOLET, 17.0)
+                    .on_hover_text(hint)
+                    .clicked()
+                {
+                    apply_preset(p, preset, setter);
+                }
+            }
+        });
     });
 }
 
@@ -1996,7 +2076,7 @@ fn draw(
                 history_graph(ui, p, t)
             });
         });
-        ui.vertical(|ui| rail(ui, p, t, meters));
+        ui.vertical(|ui| rail(ui, p, t, meters, setter));
     });
 
     ui.add_space(3.0);
@@ -2357,6 +2437,44 @@ mod tests {
                 .map(|c| c.2),
             Some(0.0)
         );
+    }
+
+    #[test]
+    fn a_factory_preset_sets_the_delivery_controls() {
+        let p = NeuralMasterParams::default();
+        let gui = StubGui::default();
+        let setter = ParamSetter::new(&gui);
+        let club = FACTORY_PRESETS
+            .iter()
+            .find(|preset| preset.name == "CLUB")
+            .expect("club preset");
+
+        apply_preset(&p, club, &setter);
+
+        let log = gui.log.lock().unwrap();
+        let value_of = |param: ParamPtr| {
+            log.iter()
+                .find(|c| c.1 == param && c.0 == "set")
+                .map(|c| c.2)
+        };
+        let expect = |param: &FloatParam, target: f32| {
+            let got = value_of(param.as_ptr()).expect("preset must set the parameter");
+            assert!(
+                (param.preview_plain(got) - target).abs() < 1e-4,
+                "{:?}: {} vs {target}",
+                param.name(),
+                param.preview_plain(got)
+            );
+        };
+        expect(&p.target_lufs, club.target_lufs);
+        expect(&p.ceiling_db, club.ceiling_db);
+        expect(&p.ai_strength, club.ai_strength);
+        expect(&p.glue, club.glue);
+        expect(&p.width, club.width);
+        // Presets must not touch what the model or the user already decided.
+        assert_eq!(value_of(p.input_db.as_ptr()), None);
+        assert_eq!(value_of(p.low_db.as_ptr()), None);
+        assert_eq!(value_of(p.output_db.as_ptr()), None);
     }
 
     #[test]

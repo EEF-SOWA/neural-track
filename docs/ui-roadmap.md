@@ -145,9 +145,17 @@ Built 2026-11-11, seen only in the headless render.
 
 ## Phase 5: state, presets and release (2–3 days)
 
-- Add a param versioning check: the new params from Phases 3–4 must load old sessions with defaults.
-- Presets: a factory set (Streaming -14, Club -9, Gentle) stored as JSON under
-  `~/Library/Application Support/Neural Master/`.
+- Built 2026-11-18: **DELIVERY** panel in the rail with three factory presets — STREAM (-14 LUFS,
+  -1.0 dBTP, glue 35 %, width 1.00x), CLUB (-9 LUFS, -0.3 dBTP, glue 60 %, width 1.15x) and
+  GENTLE (-16 LUFS, -1.5 dBTP, glue 10 %, width 1.00x). Each sets the loudness target, the
+  ceiling, `ai_strength`, `glue` and `width` through the parameter setter, so the host sees the
+  change and can undo or automate it. The presets deliberately leave input/EQ/output alone: the
+  model and the level loop own those. Defined in code, not JSON — a factory set does not need a
+  file, and code keeps it under version control. Button hover shows the exact values.
+- The editor window grew to 900x760 and the persisted key became `editor-state-v3`, so sessions
+  saved at 900x700 reopen at the default size instead of clipping the new panel.
+- Not built: user presets (the host's preset system already saves the full state), and the param
+  versioning check.
 - `cargo xtask bundle neural_master --release`, then rerun clap-validator and compare with the
   baseline in the README (30 passed, 4 failed, 10 skipped).
 - Test inside a real DAW (Reaper or Logic) with automation, resizing and reopening the editor.
