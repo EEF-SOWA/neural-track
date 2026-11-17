@@ -15,9 +15,10 @@ cargo run --release -p neural-master-train -- features /path/to/mix.wav -14 > ro
 
 `features` prints a header and one row of the 11 features, measured with exactly the same
 `Analyzer` the plugin uses (BS.1770-style K-weighted gated loudness, 200 ms inference cadence).
-The optional second argument is `target_lufs` (default `-14`). Supported WAV: PCM 8/16/24/32-bit
-and 32-bit IEEE float, mono or stereo. Mono is duplicated to both channels. `target_lufs` is part
-of the model input, so use the same target you intend to master to.
+The optional second argument is `target_lufs` (default `-14`). Supported WAV: PCM 8/16/24/32-bit,
+32-bit IEEE float and `WAVE_FORMAT_EXTENSIBLE`, mono or stereo. Mono is duplicated to both
+channels. `target_lufs` is part of the model input, so use the same target you intend to master
+to.
 
 Example row:
 
@@ -46,10 +47,19 @@ Full header (18 columns):
 loudness_db,crest_db,low_ratio,mid_ratio,high_ratio,dynamics_db,correlation,peak_db,transient_density,centroid,target_lufs,input_db,low_db,mid_db,high_db,glue,width,output_db
 ```
 
+An optional `song` column may come first (19 columns). The trainer then keeps every row of a
+song on the same side of the train/holdout split. Without it, rows are shuffled and split 4:1,
+so **add the song column or shuffle your rows** if they are grouped by source or genre.
+
+```
+song,loudness_db,...,output_db
+1000079,-18.190210,...,2.897449
+```
+
 Out-of-range values are clamped to the ranges above; non-finite values and malformed rows are
 rejected with a file/line error. Header lines and `#` comments are ignored. At least 16 labelled
-rows are required; a 4:1 train/holdout split is applied in file order, so **shuffle your rows
-before writing the CSV** if they are grouped by source or genre.
+rows are required. `stats labels.csv` prints the row, song and split counts plus how many rows
+leak across the split.
 
 The ceiling is deliberately not a label: it is a delivery specification, not a musical decision.
 
@@ -76,13 +86,36 @@ cargo build --release -p neural-master-train
 - `data/fetch_sonicmaster.py` + `data/make_labels.py` run this end-to-end over the SonicMaster
   dataset (see `data/README.md` for the experiment this produced).
 
+## 2c. Or synthesize pairs from the chain itself
+
+`synth` applies a random *inverse* chain to a source master, writes the degraded copy and prints
+the label row that teaches the model to undo it. No new labelled audio is needed.
+
+```bash
+./target/release/neural-master-train synth master.wav degraded.wav \
+    [--seed 7] [--group song-a] [--target -14] > row.csv
+```
+
+- Only invertible stages are used: input gain and width cancel exactly, EQ approximately
+  (negated gains on a parallel one-pole split are not an exact inverse), and glue stays 0 because
+  it cannot be undone. The input attenuation keeps the limiter out, so the pair stays linear.
+- The label is the inverse, not a musical decision: it restores the source, it does not master
+  it to `target_lufs`. Mix these rows with teacher or fitted rows instead of replacing them.
+- The output header starts with `song`, so a directory of synthesized rows can be concatenated
+  and split by song. `--group` defaults to the output file stem.
+
 ## 3. Train
 
 ```bash
 cargo run --release -p neural-master-train -- --data labels.csv
+cargo run --release -p neural-master-train -- --data labels.csv --eval-only  # metrics only
 cargo test --workspace
 cargo xtask bundle neural_master --release
 ```
+
+`--eval-only` trains in memory and prints the holdout metrics without rewriting
+`dsp/src/weights.rs` or `docs/model-report.md`, so a new CSV can be measured before it replaces
+the shipped model.
 
 The trainer rewrites `dsp/src/weights.rs` and `docs/model-report.md`, reporting holdout MAE and
 max error in physical units. The generated weight file records the CSV path in its header.

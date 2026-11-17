@@ -101,13 +101,13 @@ are in `research_notes/Mastering assistant training datasets/`.
 
 | Need | Status | Where / what to add |
 |---|---|---|
-| Ingest labelled rows | exists | `tools/train` `--data`: 18-column CSV, at least 16 rows (`real-data.md`) |
+| Ingest labelled rows | exists | `tools/train` `--data`: 18- or 19-column CSV (optional `song` first), at least 16 rows (`real-data.md`) |
 | Labels from audio pairs | exists, coarse | `fit` subcommand (`tools/train/src/main.rs` around line 535): 3 coordinate-descent sweeps, 0.3 dB smallest EQ step, a cost on 3 band ratios plus a pull toward the teacher, input features from the first 8 s only |
-| Synthetic pairs from our own chain | **missing** | Proposed `synth` subcommand: WAV in → random inverse settings → degraded WAV and the exact label row |
-| Holdout grouped by song, shuffled | **missing** | The trainer splits 4:1 in file order (around `main.rs:698`); SonicMaster has 7 rows per song, so the holdout leaks |
+| Synthetic pairs from our own chain | **built 2026-11-18** | `synth <in.wav> <out.wav>`: random inverse gain/EQ/width, exact label row; glue 0 because it cannot be inverted |
+| Holdout grouped by song, shuffled | **built 2026-11-18** | Optional leading `song` column; `stats` reports leaked rows. The local CSV is 936 rows / 143 songs / 0 leaked |
 | Offline render and metrics | exists (new) | `render` subcommand, Phase A |
 | Tonal-balance curves | **missing** | Phase G. AcousticBrainz bands → per-genre medians, offline script |
-| WAV input | partial | PCM/float only; WAVE_FORMAT_EXTENSIBLE is rejected and nothing is resampled |
+| WAV input | partial | PCM/float and WAVE_FORMAT_EXTENSIBLE; nothing is resampled |
 
 ## Lane status
 

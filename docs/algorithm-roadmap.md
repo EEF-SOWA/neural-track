@@ -202,14 +202,49 @@ labelled data for the EQ.
 - The real-data attempt (`docs/model-report-realdata-141.md`, 141 rows) has a holdout error of
   2–4 dB per EQ band, against 0.1–0.2 dB for the synthetic teacher. That is too few rows and
   noisy labels, not a model-size problem.
+- The 2026-11-17 rerun (936 rows over 143 songs, `data/realdata-report.md`) still reports EQ
+  MAE 2.3–2.7 dB. Its holdout was row-split in file order with about 7 rows per song, so that
+  figure leaked songs. The grouped rerun after Phase 0 (187 rows from 29 songs) gives MSE
+  0.247 and EQ MAE 2.3–2.9 dB: the leak was not the main cause, the labels are.
 - Before more training, decide whether Phase G makes it unnecessary.
 - If it stays: thousands of mix/master pairs, labels fitted through the real chain, and scoring
   by the Phase A audio metrics instead of parameter error.
+
+## Phase 0: evaluation pipeline (built 2026-11-18)
+
+The real-data experiment grew to 936 rows over 143 songs (`data/sonicmaster-labels.csv`;
+results in `data/realdata-report.md`). Holdout EQ MAE is 2.3–2.7 dB against 0.1–0.2 dB for the
+synthetic teacher, but the trainer split rows 4:1 in file order and the CSV has about 7 rows
+per song, so the holdout leaked songs. Fixed before growing the model.
+
+- Built: `--data` accepts an optional leading `song` column and splits the holdout by song.
+  `stats <labels.csv>` prints rows, songs, train/holdout sizes and leaked rows; the local CSV
+  reports 936 rows / 143 songs / 749 train / 187 holdout / 0 leaked. CSVs without the column
+  are shuffled and row-split as before.
+- Built: `synth <in.wav> <out.wav> [--seed N] [--group NAME] [--target LUFS]` applies a random
+  inverse chain (input gain, EQ, width) to a source master, writes the degraded WAV and prints
+  the exact label row. Glue and the limiter cannot be inverted; those labels stay at 0 and the
+  headroom keeps the limiter out. The EQ labels are approximate because the parallel one-pole
+  split is not exactly invertible by negated gains.
+- Built: the WAV reader accepts `WAVE_FORMAT_EXTENSIBLE`, so the Ozone reference WAVs load.
+- Built: `compare <a.wav> <b.wav>` reports integrated LUFS, crest, peak, band ratios and a
+  band-balance distance; `compare-set <in-dir> <out-dir> [--out report.csv]` does the same for
+  every matching WAV, so the `data/ozone/in` ↔ `out` pairs can be judged as a set. The local 11
+  pairs show a mean 9.27 dB LUFS lift and a mean band distance of 0.078.
+- Built: `--eval-only` trains in memory and reports the holdout without rewriting
+  `dsp/src/weights.rs` or `docs/model-report.md`. The grouped rerun (187 rows from 29 songs)
+  gives MSE 0.247 and EQ MAE 2.3–2.9 dB: leakage was not the main cause, the labels are still
+  the limit.
+- Not built: a 1/6-octave spectral distance. `compare` uses the analyzer's three band ratios.
+- Done when the grouped holdout is reported and `synth` rows train without touching the
+  SonicMaster labels.
 
 ## Order and dependencies
 
 A → B → C → D are built. A → B → C first: about a week, and it fixes what users hear first (wrong loudness, moving tone).
 D before pushing loudness hard. E and F are independent. G depends on F. H is independent.
+Phase 0 now runs before F–I: the grouped holdout and `synth` rows are the measurement the later
+phases are judged on.
 
 Not planned: multiband dynamics, linear-phase EQ, oversampled processing, certified BS.1770
 metering. Each is a larger project than anything above.

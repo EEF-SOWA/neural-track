@@ -52,6 +52,10 @@ the user-facing `target_lufs` control (the model has no genre input); see `docs/
   teacher — 141 pairs are far too few for a 1,063-parameter model. The shipped weights remain
   the teacher-calibrated ones; the experiment is preserved in `docs/model-report-realdata-141.md`
   and `docs/datasets.md`.
+- 2026-11-17 rerun: the CSV grew to 936 rows over 143 songs (about 7 rows per song) and the
+  EQ holdout MAE is still 2.3–2.7 dB (`realdata-report.md`). Rows from one song share the
+  source audio, so the holdout must be split by song; `neural-master-train stats` reports
+  leakage. The local CSV carries the `song` column for that reason.
 - Notable data finding: fitted glue is 0 for most pairs — master reproduction on this material
   is dominated by level/EQ correction, not added compression. This contradicts the synthetic
   teacher's crest→glue curve and is a target for future recalibration at larger scale.

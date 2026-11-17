@@ -57,7 +57,11 @@ live in the same crate, so training and inference cannot drift apart.
 ### Retrain / replace weights
 
 ```bash
-cargo run --release -p neural-master-train -- render [--target -14] [mix.wav ...]   # offline render + loudness/peak metrics, no files written unless --out
+cargo run --release -p neural-master-train -- render [--target -14] [mix.wav ...]   # offline render + loudness/peak metrics
+cargo run --release -p neural-master-train -- synth mix.wav degraded.wav --group song-a  # inverse-chain pair + label row
+cargo run --release -p neural-master-train -- compare ours.wav reference.wav  # LUFS/peak/band side by side
+cargo run --release -p neural-master-train -- compare-set in/ out/ --out report.csv  # same, one row per pair
+cargo run --release -p neural-master-train -- stats labels.csv    # rows, songs, split and leakage
 cargo run --release -p neural-master-train   # rewrites dsp/src/weights.rs + docs/model-report.md
 cargo test -p neural_master_dsp              # parity test: model vs teacher
 ```

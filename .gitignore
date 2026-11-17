@@ -2,5 +2,9 @@
 /dist
 /data/dataset.csv
 *.log
+__pycache__/
 /data/sonicmaster/
 /data/sonicmaster-labels.csv
+/data/ozone/
+/data/realdata-weights.rs
+/data/realdata-report.md
