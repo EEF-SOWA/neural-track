@@ -20,7 +20,7 @@ pub mod weights;
 
 pub use analysis::{integrated_lufs, Analyzer, LoudnessMeter};
 pub use chain::{ChainParams, MasteringChain, LOOKAHEAD_SAMPLES};
-pub use features::{Features, Settings};
+pub use features::{reference_eq_gains, Features, Settings};
 pub use gain_match::{target_trim_step, GainMatch};
 pub use model::Model;
 

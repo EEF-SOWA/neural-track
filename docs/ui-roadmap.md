@@ -126,6 +126,16 @@ Built 2026-11-11, seen only in the headless render.
 - Tested: updated ballistics and gain tests; layout fit. Seen only in the headless render, as a
   still frame, so the motion itself is unseen.
 
+## Reference match (built 2026-11-18)
+
+- Drag a WAV onto the editor to measure its low/mid/high balance (first 60 s, same analyzer as
+  the plugin) and load it as the reference target.
+- Header: `REF` pill toggles `ref_match`; the target shows as `LOW/MID/HIGH` percentages with the
+  file name on hover; `×` clears it. A failed load shows `REF ERR` with the reason on hover.
+- The correction is ±3 dB per band and runs inside the AI suggestion, so `AI Strength` blends it.
+- Limits: no file dialog, drag-and-drop only; the reference is not persisted; 60 s cap. The
+  reader accepts PCM/float/WAVE_FORMAT_EXTENSIBLE and mono or stereo.
+
 ## Phase 5: state, presets and release (2–3 days)
 
 - Add a param versioning check: the new params from Phases 3–4 must load old sessions with defaults.

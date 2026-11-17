@@ -76,7 +76,7 @@ Swap in weights trained on real mastered material by keeping the same six consta
 | `input` | Input gain | -24..+24 dB | 0 |
 | `low` / `mid` / `high` | Parallel EQ bands | -12..+12 dB | 0 |
 | `glue` | Compressor amount | 0..100% | 0 |
-| `width` | Mid/side width | 0..2x | 1 |
+| `width` | Mid/side width; above 1x the side below 120 Hz fades to mono | 0..2x | 1 |
 | `output` | Output trim | -24..+24 dB | 0 |
 | `ceiling` | True-peak limiter ceiling | -12..0 dBFS | -1 |
 | `ai_assist` | Enable AI blending | on/off | on |
@@ -85,6 +85,7 @@ Swap in weights trained on real mastered material by keeping the same six consta
 | `ai_hold` | Learn 10 s, then hold the AI suggestion | on/off | off |
 | `bypass` | 10 ms crossfaded bypass | on/off | off |
 | `gain_match` | A/B loudness match (see below) | on/off | off |
+| `ref_match` | Match a dropped reference master's low/mid/high balance (see below) | on/off | off |
 | `bypass_eq` / `bypass_dyn` / `bypass_img` / `bypass_max` | Per-module bypass: that module's controls and the AI suggestion for them become neutral (maximizer: output 0 dB, ceiling 0 dBFS) | on/off | off |
 
 With AI off and every control at its default the chain is a bit-exact wire, delayed by the
@@ -100,6 +101,17 @@ not level. It only attenuates, because a boost after the limiter would break the
 means **bypass is not a pure wire while gain match is on**: if the processed signal is quieter, the
 bypassed signal is turned down. The last trim is held through silence so the level does not pump
 between tracks. The editor shows the short-term levels, the active trim and a 30 s history.
+
+## Reference match
+
+Drop a mastered WAV onto the editor to load its tone. The editor measures the file with the same
+analyzer as the plugin (first 60 s) and stores its low/mid/high energy balance. While `ref_match`
+is on, the assistant adds a ±3 dB per-band EQ correction that moves the current input towards
+that balance. The correction is part of the AI suggestion, so `AI Strength` blends it in and the
+manual controls stay authoritative. The header shows the target percentages; `×` clears it.
+
+The reference is not saved with the session and there is no file dialog: drag and drop is the
+only loader. This is a three-band stopgap for the full tonal-balance target in Phase G.
 
 ## Build and test
 

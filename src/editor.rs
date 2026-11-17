@@ -1,7 +1,8 @@
 use crate::meters::{self, Meters};
 use crate::spectrum::{self, Spectrum};
 use crate::vectorscope::{self, Vectorscope};
-use crate::{lerp, NeuralMasterParams, Telemetry, HIST_LEN};
+use crate::{lerp, NeuralMasterParams, ReferenceTarget, Telemetry, HIST_LEN};
+use neural_master_dsp::Analyzer;
 use nih_plug::prelude::*;
 use nih_plug_egui::create_egui_editor;
 use nih_plug_egui::egui::{
@@ -42,6 +43,7 @@ fn load(field: &AtomicF32) -> f32 {
 pub(crate) fn create(
     params: Arc<NeuralMasterParams>,
     telemetry: Arc<Telemetry>,
+    reference: Arc<ReferenceTarget>,
 ) -> Option<Box<dyn Editor>> {
     create_egui_editor(
         params.editor_state.clone(),
@@ -57,7 +59,16 @@ pub(crate) fn create(
                 20.0 * load(&telemetry.limiter_gain).max(1e-6).log10(),
                 dt,
             );
-            frame(ctx, &params, &telemetry, setter, spectrum, scope, meters);
+            frame(
+                ctx,
+                &params,
+                &telemetry,
+                &reference,
+                setter,
+                spectrum,
+                scope,
+                meters,
+            );
         },
     )
 }
@@ -73,10 +84,12 @@ fn style(ctx: &egui::Context) {
 }
 
 /// One GUI frame. Returns the rect the content occupies, so a test can check it fits the window.
+#[allow(clippy::too_many_arguments)]
 fn frame(
     ctx: &egui::Context,
     p: &NeuralMasterParams,
     t: &Telemetry,
+    reference: &ReferenceTarget,
     setter: &ParamSetter<'_>,
     spec: &Spectrum,
     scope: &Vectorscope,
@@ -85,7 +98,7 @@ fn frame(
     egui::CentralPanel::default()
         .frame(egui::Frame::default().fill(BG).inner_margin(12.0))
         .show(ctx, |ui| {
-            draw(ui, p, t, setter, spec, scope, meters);
+            draw(ui, p, t, reference, setter, spec, scope, meters);
             // The panel stretches min_rect over the whole window, so the cursor is the real bottom.
             Rect::from_min_max(
                 ui.min_rect().min,
@@ -998,6 +1011,159 @@ fn apply_ai(p: &NeuralMasterParams, t: &Telemetry, setter: &ParamSetter<'_>) {
     set(&p.ai_strength, 0.0);
 }
 
+const REF_NAME_ID: &str = "reference-name";
+const REF_STATUS_ID: &str = "reference-status";
+
+struct ReferenceWav {
+    sample_rate: f32,
+    frames: Vec<[f32; 2]>,
+}
+
+fn le_u16(b: &[u8], o: usize) -> u16 {
+    u16::from_le_bytes([b[o], b[o + 1]])
+}
+
+fn le_u32(b: &[u8], o: usize) -> u32 {
+    u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
+}
+
+/// Minimal WAV reader for the reference loader: PCM 8/16/24/32-bit, float 32 and
+/// WAVE_FORMAT_EXTENSIBLE. Reads at most the first 60 s and keeps the first two channels.
+fn read_reference_wav(path: &std::path::Path) -> Result<ReferenceWav, String> {
+    let b = std::fs::read(path).map_err(|e| format!("{path:?}: {e}"))?;
+    if b.len() < 44 || &b[0..4] != b"RIFF" || &b[8..12] != b"WAVE" {
+        return Err("not a RIFF/WAVE file".into());
+    }
+    let mut offset = 12usize;
+    let mut fmt: Option<(u16, u16, u32, u16)> = None;
+    let mut data: Option<(usize, usize)> = None;
+    while offset + 8 <= b.len() {
+        let id = &b[offset..offset + 4];
+        let size = le_u32(&b, offset + 4) as usize;
+        let start = offset + 8;
+        let end = (start + size).min(b.len());
+        if id == b"fmt " && end >= start + 16 {
+            let mut tag = le_u16(&b, start);
+            if tag == 0xFFFE && end >= start + 26 {
+                tag = le_u16(&b, start + 24);
+            }
+            fmt = Some((
+                tag,
+                le_u16(&b, start + 2),
+                le_u32(&b, start + 4),
+                le_u16(&b, start + 14),
+            ));
+        } else if id == b"data" {
+            data = Some((start, end));
+        }
+        offset = start + size + (size & 1);
+    }
+    let (tag, channels, sample_rate, bits) = fmt.ok_or("missing fmt chunk")?;
+    let (start, end) = data.ok_or("missing data chunk")?;
+    if !(1..=2).contains(&channels) || sample_rate == 0 {
+        return Err(format!("unsupported channel count {channels}"));
+    }
+    let width = (bits / 8) as usize;
+    if width == 0 {
+        return Err(format!("unsupported bit depth {bits}"));
+    }
+    let channels = channels as usize;
+    let max_frames = (sample_rate as usize * 60).min((end - start) / (width * channels));
+    let mut frames = Vec::with_capacity(max_frames);
+    for i in 0..max_frames {
+        let mut frame = [0.0f32; 2];
+        for (c, slot) in frame.iter_mut().enumerate().take(channels) {
+            let p = start + (i * channels + c) * width;
+            *slot = match (tag, bits) {
+                (3, 32) => f32::from_le_bytes([b[p], b[p + 1], b[p + 2], b[p + 3]]),
+                (1, 8) => (b[p] as f32 - 128.0) / 128.0,
+                (1, 16) => i16::from_le_bytes([b[p], b[p + 1]]) as f32 / 32_768.0,
+                (1, 24) => {
+                    let raw = (b[p] as i32) | ((b[p + 1] as i32) << 8) | ((b[p + 2] as i32) << 16);
+                    let signed = if raw & 0x80_0000 != 0 {
+                        raw | !0xFF_FFFF
+                    } else {
+                        raw
+                    };
+                    signed as f32 / 8_388_608.0
+                }
+                (1, 32) => {
+                    i32::from_le_bytes([b[p], b[p + 1], b[p + 2], b[p + 3]]) as f32
+                        / 2_147_483_648.0
+                }
+                _ => return Err(format!("unsupported WAV format {tag}/{bits}")),
+            };
+        }
+        if channels == 1 {
+            frame[1] = frame[0];
+        }
+        frames.push(frame);
+    }
+    Ok(ReferenceWav {
+        sample_rate: sample_rate as f32,
+        frames,
+    })
+}
+
+/// Measure a reference master's low/mid/high balance with the runtime analyzer.
+fn analyze_reference(path: &std::path::Path) -> Result<[f32; 3], String> {
+    let wav = read_reference_wav(path)?;
+    if wav.frames.is_empty() {
+        return Err("reference has no audio".into());
+    }
+    let mut analyzer = Analyzer::new(wav.sample_rate);
+    for frame in &wav.frames {
+        analyzer.process_sample(frame[0], frame[1]);
+    }
+    let features = analyzer.snapshot();
+    if features.loudness_db <= -39.5 {
+        return Err("reference is silent or below the analyzer floor".into());
+    }
+    Ok([features.low_ratio, features.mid_ratio, features.high_ratio])
+}
+
+fn handle_reference_drop(
+    ui: &Ui,
+    p: &NeuralMasterParams,
+    reference: &ReferenceTarget,
+    setter: &ParamSetter<'_>,
+) {
+    let Some(path) = ui
+        .ctx()
+        .input(|i| i.raw.dropped_files.iter().find_map(|f| f.path.clone()))
+    else {
+        return;
+    };
+    if !path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("wav"))
+    {
+        return;
+    }
+    let name = path
+        .file_name()
+        .map_or_else(String::new, |s| s.to_string_lossy().into_owned());
+    match analyze_reference(&path) {
+        Ok(bands) => {
+            reference.set(bands);
+            setter.begin_set_parameter(&p.ref_match);
+            setter.set_parameter(&p.ref_match, true);
+            setter.end_set_parameter(&p.ref_match);
+            ui.ctx().data_mut(|d| {
+                d.insert_temp(egui::Id::new(REF_NAME_ID), name);
+                d.remove::<String>(egui::Id::new(REF_STATUS_ID));
+            });
+        }
+        Err(e) => {
+            ui.ctx().data_mut(|d| {
+                d.insert_temp(egui::Id::new(REF_STATUS_ID), format!("REF ERROR: {e}"));
+            });
+        }
+    }
+}
+
+
 /// Meter colour at a level: emerald -> yellow from -12 dBFS -> crimson from -3 dBFS.
 fn level_color(db: f32) -> Color32 {
     if db < -3.0 {
@@ -1511,17 +1677,29 @@ fn ai_chip(ui: &mut Ui, width: f32, label: &str, value: String, norm: f32, activ
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw(
     ui: &mut Ui,
     p: &NeuralMasterParams,
     t: &Telemetry,
+    reference: &ReferenceTarget,
     setter: &ParamSetter<'_>,
     spec: &Spectrum,
     scope: &Vectorscope,
     meters: &Meters,
 ) {
+    handle_reference_drop(ui, p, reference, setter);
     let global_byp = p.bypass.value();
     let ai_on = p.ai_assist.value();
+    let ref_bands = reference.get();
+    let ref_name = ui
+        .ctx()
+        .data(|d| d.get_temp::<String>(egui::Id::new(REF_NAME_ID)))
+        .unwrap_or_default();
+    let ref_status = ui
+        .ctx()
+        .data(|d| d.get_temp::<String>(egui::Id::new(REF_STATUS_ID)))
+        .unwrap_or_default();
 
     ui.horizontal(|ui| {
         let (badge, _) = ui.allocate_exact_size(vec2(10.0, 20.0), Sense::hover());
@@ -1547,7 +1725,34 @@ fn draw(
             ui.spacing_mut().item_spacing.x = 5.0;
             param_pill(ui, "BYPASS", &p.bypass, CRIMSON, setter);
             param_pill(ui, "ASSISTANT", &p.ai_assist, AMBER, setter);
+            param_pill(ui, "REF", &p.ref_match, MAGENTA, setter);
             param_pill(ui, "GAIN MATCH", &p.gain_match, CYAN, setter);
+            if let Some(bands) = ref_bands {
+                ui.label(
+                    RichText::new(format!(
+                        "{:.0}/{:.0}/{:.0}",
+                        bands[0] * 100.0,
+                        bands[1] * 100.0,
+                        bands[2] * 100.0
+                    ))
+                    .monospace()
+                    .size(9.5)
+                    .color(MAGENTA),
+                )
+                .on_hover_text(format!("Reference: {ref_name}"));
+                if ui.small_button("×").on_hover_text("Clear reference").clicked() {
+                    reference.clear();
+                    ui.ctx().data_mut(|d| {
+                        d.remove::<String>(egui::Id::new(REF_NAME_ID));
+                        d.remove::<String>(egui::Id::new(REF_STATUS_ID));
+                    });
+                }
+            } else if ref_status.is_empty() {
+                ui.label(small("DROP REF WAV", DIM))
+                    .on_hover_text("Drop a mastered WAV here to match its low/mid/high balance.");
+            } else {
+                ui.label(small("REF ERR", CRIMSON)).on_hover_text(ref_status);
+            }
             ui.label(small("MLP 11-24-24-7", DIM));
         });
     });
@@ -1823,7 +2028,7 @@ mod tests {
                 )),
                 ..Default::default()
             };
-            let _ = ctx.run(input, |ctx| content = frame(ctx, p, t, &setter, spec, scope, &Meters::new()));
+            let _ = ctx.run(input, |ctx| content = frame(ctx, p, t, &ReferenceTarget::default(), &setter, spec, scope, &Meters::new()));
         }
         content
     }
@@ -1869,7 +2074,7 @@ mod tests {
                 ..Default::default()
             };
             let _ = ctx.run(input, |ctx| {
-                frame(ctx, &p, &t, &setter, &spec, &scope, &Meters::new());
+                frame(ctx, &p, &t, &ReferenceTarget::default(), &setter, &spec, &scope, &Meters::new());
             });
         };
         step(vec![]);
@@ -2077,6 +2282,36 @@ mod tests {
                 .map(|c| c.2),
             Some(0.0)
         );
+    }
+
+    #[test]
+    fn reference_reader_accepts_float_wav() {
+        let path = std::env::temp_dir().join("neural-master-ref-test.wav");
+        let frames = [[0.5f32, -0.5], [0.25, -0.25]];
+        let data_len = (frames.len() * 8) as u32;
+        let mut b = Vec::new();
+        b.extend_from_slice(b"RIFF");
+        b.extend_from_slice(&(36 + data_len).to_le_bytes());
+        b.extend_from_slice(b"WAVEfmt ");
+        b.extend_from_slice(&16u32.to_le_bytes());
+        b.extend_from_slice(&3u16.to_le_bytes());
+        b.extend_from_slice(&2u16.to_le_bytes());
+        b.extend_from_slice(&48_000u32.to_le_bytes());
+        b.extend_from_slice(&(48_000u32 * 8).to_le_bytes());
+        b.extend_from_slice(&8u16.to_le_bytes());
+        b.extend_from_slice(&32u16.to_le_bytes());
+        b.extend_from_slice(b"data");
+        b.extend_from_slice(&data_len.to_le_bytes());
+        for frame in frames {
+            for sample in frame {
+                b.extend_from_slice(&sample.to_le_bytes());
+            }
+        }
+        std::fs::write(&path, b).unwrap();
+        let wav = read_reference_wav(&path).unwrap();
+        std::fs::remove_file(&path).ok();
+        assert_eq!(wav.sample_rate, 48_000.0);
+        assert_eq!(wav.frames, frames);
     }
 
 }

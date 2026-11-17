@@ -180,6 +180,20 @@ Now: one-pole splits at 200 Hz and 4 kHz (6 dB/octave), so each band leaks widel
   `eq_db` in the editor needs the new response.
 - Done when the retrained parity test passes and the display matches a measured sweep within 0.5 dB.
 
+## Phase G-lite: reference 3-band match (built 2026-11-18)
+
+A stopgap before Phase G, using the existing three-band analyzer and EQ.
+
+- The editor accepts a dropped WAV, measures its low/mid/high balance with the runtime
+  `Analyzer` (first 60 s) and publishes it through `ReferenceTarget`.
+- While `ref_match` is on, `reference_eq_gains` adds ±3 dB per band, 24 dB per unit ratio
+  difference, to the model's EQ suggestion. `AI Strength` blends it; manual controls stay
+  authoritative.
+- Tested: matching targets give zero, a bass-light mix gets low gain, a mid/high-heavy mix gets
+  cuts, and the correction clamps at ±3 dB. The editor test covers the dropped-WAV reader.
+- Limits: input-only, no output feedback; three wide bands; the reference is not persisted and
+  drag-and-drop is the only loader. Phase G replaces it with a 10-band target curve.
+
 ## Phase G: tonal-balance target (4–6 days)
 
 This is the larger change and the one closest to what Ozone does. It also removes the need for
@@ -192,10 +206,14 @@ labelled data for the EQ.
 - The MLP then covers only what a curve cannot: glue, width and gain staging. Or it is retired.
 - Done when the band error against the target falls on the test set and you prefer it by ear.
 
-## Phase H: imager (1 day)
+## Phase H: imager (built 2026-11-18, bass part)
 
-- Keep the low end mono: apply width only above about 120 Hz.
-- Reduce widening automatically when the correlation goes negative.
+- Above unity width, the side signal below 120 Hz is faded towards mono with a 4th-order
+  Linkwitz-Riley high-pass as the widening grows; at or below unity the old width law is
+  unchanged, so the neutral setting stays a wire.
+- Tested: at width 2 a 60 Hz side tone falls from 0.1 to 0.012 while an 8 kHz side tone rises to
+  0.177. `zero_width_is_mono` still passes.
+- Not built: reducing widening automatically when the correlation goes negative.
 
 ## Phase I: model and data (open-ended)
 

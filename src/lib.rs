@@ -9,10 +9,10 @@
 use nih_plug::prelude::*;
 use nih_plug_egui::EguiState;
 use neural_master_dsp::{
-    features::N_FEATURES, target_trim_step, Analyzer, ChainParams, Features, GainMatch,
-    MasteringChain, Model, Settings, LOOKAHEAD_SAMPLES,
+    features::N_FEATURES, reference_eq_gains, target_trim_step, Analyzer, ChainParams, Features,
+    GainMatch, MasteringChain, Model, Settings, LOOKAHEAD_SAMPLES,
 };
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 mod editor;
@@ -56,6 +56,46 @@ impl Learner {
         }
         self.done = true;
         Some(Features::from_array(self.sum.map(|s| s / LEARN_STEPS as f32)))
+    }
+}
+
+/// Band-balance target for the reference match: the low/mid/high energy balance of a master the
+/// user loaded. The editor writes it, the audio thread only reads.
+pub struct ReferenceTarget {
+    valid: AtomicBool,
+    bands: [AtomicF32; 3],
+}
+
+impl ReferenceTarget {
+    pub fn new() -> Self {
+        Self {
+            valid: AtomicBool::new(false),
+            bands: std::array::from_fn(|_| AtomicF32::new(0.0)),
+        }
+    }
+
+    /// Publish a measured balance. Values are clamped to a sane 0..1 range.
+    pub fn set(&self, bands: [f32; 3]) {
+        for (field, value) in self.bands.iter().zip(bands) {
+            field.store(value.clamp(0.0, 1.0), Ordering::Relaxed);
+        }
+        self.valid.store(true, Ordering::Release);
+    }
+
+    pub fn clear(&self) {
+        self.valid.store(false, Ordering::Release);
+    }
+
+    pub fn get(&self) -> Option<[f32; 3]> {
+        self.valid.load(Ordering::Acquire).then(|| {
+            std::array::from_fn(|i| self.bands[i].load(Ordering::Relaxed))
+        })
+    }
+}
+
+impl Default for ReferenceTarget {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -229,6 +269,9 @@ pub struct NeuralMasterParams {
     pub bypass: BoolParam,
     #[id = "gain_match"]
     pub gain_match: BoolParam,
+    /// Match the loaded reference master's low/mid/high balance with the EQ.
+    #[id = "ref_match"]
+    pub ref_match: BoolParam,
     /// Per-module bypass: the module's controls (and the AI's suggestion for them) become neutral.
     #[id = "bypass_eq"]
     pub bypass_eq: BoolParam,
@@ -276,6 +319,7 @@ impl Default for NeuralMasterParams {
             ai_hold: BoolParam::new("AI Hold", false),
             bypass: BoolParam::new("Bypass", false),
             gain_match: BoolParam::new("Gain Match", false),
+            ref_match: BoolParam::new("Reference Match", false),
             bypass_eq: BoolParam::new("EQ Bypass", false),
             bypass_dyn: BoolParam::new("Dynamics Bypass", false),
             bypass_img: BoolParam::new("Imager Bypass", false),
@@ -287,11 +331,14 @@ impl Default for NeuralMasterParams {
 pub struct NeuralMaster {
     params: Arc<NeuralMasterParams>,
     telemetry: Arc<Telemetry>,
+    reference: Arc<ReferenceTarget>,
 
     analyzer: Analyzer,
     chain: MasteringChain,
     matcher: GainMatch,
     last_ai: Settings,
+    /// Latest input measurement, used by the reference match between analysis steps.
+    last_features: Features,
     /// Closed-loop trim (dB) into the limiter that makes the output meet `target_lufs`.
     target_trim: f32,
     learner: Learner,
@@ -313,10 +360,12 @@ impl Default for NeuralMaster {
         Self {
             params: Arc::new(NeuralMasterParams::default()),
             telemetry: Arc::new(Telemetry::default()),
+            reference: Arc::new(ReferenceTarget::new()),
             analyzer: Analyzer::new(48_000.0),
             chain: MasteringChain::new(48_000.0),
             matcher: GainMatch::new(48_000.0),
             last_ai: Settings::default(),
+            last_features: Features::default(),
             target_trim: 0.0,
             learner: Learner::default(),
             dry_delay: [(0.0, 0.0); LOOKAHEAD_SAMPLES],
@@ -346,6 +395,26 @@ impl NeuralMaster {
         }
     }
 
+    /// Add the reference master's band-balance correction to a suggestion. The correction is
+    /// limited to ±3 dB per band and clamped to the model's setting ranges.
+    fn reference_matched(&self, mut ai: Settings, features: &Features) -> Settings {
+        if !self.params.ref_match.value() {
+            return ai;
+        }
+        let Some(target) = self.reference.get() else {
+            return ai;
+        };
+        let gains = reference_eq_gains(
+            [features.low_ratio, features.mid_ratio, features.high_ratio],
+            target,
+        );
+        ai.low_db += gains[0];
+        ai.mid_db += gains[1];
+        ai.high_db += gains[2];
+        ai.clamp_to_ranges();
+        ai
+    }
+
     /// Blend the manual controls and the network's recommendation. Called once per buffer so
     /// manual/automation changes remain responsive even between inferences.
     fn update_chain_target(&mut self) {
@@ -355,7 +424,7 @@ impl NeuralMaster {
         } else {
             0.0
         };
-        let ai = self.last_ai;
+        let ai = self.reference_matched(self.last_ai, &self.last_features);
         let mut target = ChainParams {
             input_db: lerp(manual.input_db, ai.input_db, strength),
             low_db: lerp(manual.low_db, ai.low_db, strength),
@@ -393,6 +462,7 @@ impl NeuralMaster {
     fn run_analysis(&mut self) {
         let mut features = self.analyzer.snapshot();
         features.target_lufs = self.params.target_lufs.value();
+        self.last_features = features;
 
         let t = &self.telemetry;
         t.set(&t.loudness, features.loudness_db);
@@ -417,10 +487,11 @@ impl NeuralMaster {
             Model::infer_settings(&features)
         };
         self.last_ai = ai;
+        let shown = self.reference_matched(ai, &features);
         t.set(&t.ai_input, ai.input_db);
-        t.set(&t.ai_low, ai.low_db);
-        t.set(&t.ai_mid, ai.mid_db);
-        t.set(&t.ai_high, ai.high_db);
+        t.set(&t.ai_low, shown.low_db);
+        t.set(&t.ai_mid, shown.mid_db);
+        t.set(&t.ai_high, shown.high_db);
         t.set(&t.ai_glue, ai.glue);
         t.set(&t.ai_width, ai.width);
         t.set(&t.ai_output, ai.output_db);
@@ -484,7 +555,11 @@ impl Plugin for NeuralMaster {
     }
 
     fn editor(&mut self, _async_executor: AsyncExecutor<Self>) -> Option<Box<dyn Editor>> {
-        editor::create(self.params.clone(), self.telemetry.clone())
+        editor::create(
+            self.params.clone(),
+            self.telemetry.clone(),
+            self.reference.clone(),
+        )
     }
 
     fn initialize(
@@ -512,6 +587,7 @@ impl Plugin for NeuralMaster {
         self.chain.reset();
         self.matcher.reset();
         self.last_ai = Settings::default();
+        self.last_features = Features::default();
         self.target_trim = 0.0;
         self.learner = Learner::default();
         self.dry_delay = [(0.0, 0.0); LOOKAHEAD_SAMPLES];
@@ -682,6 +758,38 @@ mod tests {
         assert!((t.glue - 0.56).abs() < 1e-4, "{}", t.glue);
         // The delivery ceiling is never predicted by the model.
         assert!((t.ceiling_db + 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn reference_match_adds_a_bounded_eq_correction() {
+        let params = NeuralMasterParams {
+            ref_match: BoolParam::new("", true),
+            ..Default::default()
+        };
+        let plugin = NeuralMaster {
+            params: Arc::new(params),
+            ..Default::default()
+        };
+        plugin.reference.set([0.40, 0.45, 0.15]);
+        let features = Features {
+            low_ratio: 0.20,
+            mid_ratio: 0.50,
+            high_ratio: 0.30,
+            ..Default::default()
+        };
+        let ai = Settings {
+            low_db: 1.0,
+            mid_db: -1.0,
+            high_db: 0.0,
+            ..Default::default()
+        };
+        let out = plugin.reference_matched(ai, &features);
+        assert!((out.low_db - 4.0).abs() < 1e-4, "{}", out.low_db);
+        assert!((out.mid_db + 2.2).abs() < 1e-4, "{}", out.mid_db);
+        assert!((out.high_db + 3.0).abs() < 1e-4, "{}", out.high_db);
+
+        let off = NeuralMaster::default();
+        assert_eq!(off.reference_matched(ai, &features), ai, "off by default");
     }
 
     #[test]

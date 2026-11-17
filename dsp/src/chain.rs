@@ -139,6 +139,11 @@ pub struct MasteringChain {
     a_rms: f32,
     a_lvl: f32,
     a_mk: f32,
+    /// Side-signal 4th-order Linkwitz-Riley high-pass at 120 Hz. The low side is faded to mono
+    /// as the widener opens, without letting bass into the side image.
+    side_hp_b: [f32; 3],
+    side_hp_a: [f32; 3],
+    side_hp_z: [[f32; 2]; 2],
 
     target: ChainParams,
     cur: ChainParams,
@@ -218,6 +223,9 @@ impl MasteringChain {
             a_rms: 0.0,
             a_lvl: 0.0,
             a_mk: 0.0,
+            side_hp_b: [0.0; 3],
+            side_hp_a: [0.0; 3],
+            side_hp_z: [[0.0; 2]; 2],
             target,
             cur: target,
             g_in: 1.0,
@@ -279,6 +287,16 @@ impl MasteringChain {
         self.a_rms = 1.0 - (-1.0 / (0.010 * sr)).exp();
         self.a_lvl = 1.0 - (-1.0 / (3.0 * sr)).exp();
         self.a_mk = 1.0 - (-1.0 / (1.0 * sr)).exp();
+        let w0 = TAU * 120.0 / sr;
+        let (sin, cos) = (w0.sin(), w0.cos());
+        let alpha = sin * std::f32::consts::FRAC_1_SQRT_2;
+        let a0 = 1.0 + alpha;
+        self.side_hp_b = [
+            (1.0 + cos) * 0.5 / a0,
+            -(1.0 + cos) / a0,
+            (1.0 + cos) * 0.5 / a0,
+        ];
+        self.side_hp_a = [1.0, -2.0 * cos / a0, (1.0 - alpha) / a0];
         // A 20 ms hold bridges the half-cycles of bass down to 25 Hz.
         self.hold_len = (0.020 * sr) as usize;
         self.a_lim_fast = 1.0 - (-1.0 / (0.040 * sr)).exp();
@@ -298,6 +316,7 @@ impl MasteringChain {
         self.lp_4000_r = 0.0;
         (self.sc, self.rms_sq, self.lvl_sq, self.gr_db_avg) = ([0.0; 4], 0.0, 0.0, 0.0);
         self.gr = 1.0;
+        self.side_hp_z = [[0.0; 2]; 2];
         self.delay_l = [0.0; LOOKAHEAD_SAMPLES];
         self.delay_r = [0.0; LOOKAHEAD_SAMPLES];
         self.delay_idx = 0;
@@ -400,6 +419,20 @@ impl MasteringChain {
         *lp200 = flush(*lp200 + self.a_200 * (x - *lp200));
         *lp4000 = flush(*lp4000 + self.a_4000 * (x - *lp4000));
         (*lp200, *lp4000 - *lp200, x - *lp4000)
+    }
+
+    /// Two cascaded Butterworth biquads: a 4th-order Linkwitz-Riley high-pass at 120 Hz.
+    #[inline]
+    fn side_highpass(&mut self, x: f32) -> f32 {
+        let (b, a) = (self.side_hp_b, self.side_hp_a);
+        let mut y = x;
+        for z in &mut self.side_hp_z {
+            let out = b[0] * y + z[0];
+            z[0] = b[1] * y - a[1] * out + z[1];
+            z[1] = b[2] * y - a[2] * out;
+            y = out;
+        }
+        y
     }
 
     /// Push a sample into the interpolator history and return the largest of the sample peak and
@@ -542,9 +575,18 @@ impl MasteringChain {
         out_l *= comp_gain;
         out_r *= comp_gain;
 
-        // 5. Mid/side width.
+        // 5. Mid/side width. Above unity the low side (below 120 Hz) is faded towards mono as
+        // the widening grows, so the bass does not spread; at or below unity the old law holds.
         let mid = 0.5 * (out_l + out_r);
-        let side = 0.5 * (out_l - out_r) * self.cur.width;
+        let side_raw = 0.5 * (out_l - out_r);
+        let high_side = self.side_highpass(side_raw);
+        let low_side = side_raw - high_side;
+        let width = self.cur.width;
+        let side = if width <= 1.0 {
+            side_raw * width
+        } else {
+            low_side * (2.0 - width).clamp(0.0, 1.0) + high_side * width
+        };
         ((mid + side) * self.g_out, (mid - side) * self.g_out)
     }
 
@@ -901,6 +943,34 @@ mod tests {
             let (l, r) = c.process(s, -s);
             assert!((l - r).abs() < 1e-6, "{l} vs {r}");
         }
+    }
+
+    #[test]
+    fn widening_keeps_the_bass_mono_but_spreads_the_treble() {
+        let peak_at = |freq: f32| {
+            let mut c = MasteringChain::new(48_000.0);
+            engaged(
+                &mut c,
+                ChainParams {
+                    width: 2.0,
+                    ceiling_db: 0.0,
+                    ..ChainParams::default()
+                },
+            );
+            let mut peak = 0.0f32;
+            for i in 0..24_000 {
+                let s = 0.1 * (TAU * freq * i as f32 / 48_000.0).sin();
+                let (l, _) = c.process(s, -s);
+                if i > 12_000 {
+                    peak = peak.max(l.abs());
+                }
+            }
+            peak
+        };
+        let bass = peak_at(60.0);
+        let treble = peak_at(8_000.0);
+        assert!(bass < 0.03, "60 Hz side leaked through the widener: {bass}");
+        assert!(treble > 0.15, "8 kHz side was not widened: {treble}");
     }
 
     #[test]
