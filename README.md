@@ -117,9 +117,9 @@ clears it back to the default. While `ref_match` is on, the fitted EQ **replaces
 (glue, width and gain staging still come from the model), and `AI Strength` blends the result
 with the manual controls.
 
-The reference is not saved with the session and there is no file dialog: drag and drop is the
-only loader. The actuator is still three wide bands, so a ten-band target is approximated rather
-than matched band for band.
+The reference is saved with the session (curve and file name) and restored on reopen. There is no
+file dialog: drag and drop is the only loader. The actuator is still three wide bands, so a
+ten-band target is approximated rather than matched band for band.
 
 ## Build and test
 

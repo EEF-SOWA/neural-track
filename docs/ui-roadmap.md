@@ -135,8 +135,10 @@ Built 2026-11-11, seen only in the headless render.
   With nothing loaded, `REF` matches the built-in master curve.
 - The fitted gains replace the model's EQ (±3 dB per band) while REF is on; glue, width and gain
   staging still come from the model, and `AI Strength` blends the whole suggestion.
-- Limits: no file dialog, drag-and-drop only; the reference is not persisted; 60 s cap. The
-  reader accepts PCM/float/WAVE_FORMAT_EXTENSIBLE and mono or stereo.
+- The reference is saved with the session (curve and file name) and restored when the project is
+  reopened.
+- Limits: no file dialog, drag-and-drop only; 60 s cap. The reader accepts
+  PCM/float/WAVE_FORMAT_EXTENSIBLE and mono or stereo.
 
 ## Phase 5: state, presets and release (2–3 days)
 

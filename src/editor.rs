@@ -1005,7 +1005,6 @@ fn apply_ai(p: &NeuralMasterParams, t: &Telemetry, setter: &ParamSetter<'_>) {
     set(&p.ai_strength, 0.0);
 }
 
-const REF_NAME_ID: &str = "reference-name";
 const REF_STATUS_ID: &str = "reference-status";
 
 struct ReferenceWav {
@@ -1181,13 +1180,14 @@ fn handle_reference_drop(
     match analyze_reference(&path) {
         Ok(bands) => {
             reference.set(bands);
+            if let Ok(mut saved) = p.reference.lock() {
+                *saved = crate::encode_reference(&name, &bands);
+            }
             setter.begin_set_parameter(&p.ref_match);
             setter.set_parameter(&p.ref_match, true);
             setter.end_set_parameter(&p.ref_match);
-            ui.ctx().data_mut(|d| {
-                d.insert_temp(egui::Id::new(REF_NAME_ID), name);
-                d.remove::<String>(egui::Id::new(REF_STATUS_ID));
-            });
+            ui.ctx()
+                .data_mut(|d| d.remove::<String>(egui::Id::new(REF_STATUS_ID)));
         }
         Err(e) => {
             ui.ctx().data_mut(|d| {
@@ -1725,11 +1725,16 @@ fn draw(
     handle_reference_drop(ui, p, reference, setter);
     let global_byp = p.bypass.value();
     let ai_on = p.ai_assist.value();
-    let ref_bands = reference.get();
-    let ref_name = ui
-        .ctx()
-        .data(|d| d.get_temp::<String>(egui::Id::new(REF_NAME_ID)))
-        .unwrap_or_default();
+    // The persisted string is the source of truth: it survives the session and carries the name.
+    let saved = p
+        .reference
+        .lock()
+        .ok()
+        .and_then(|text| crate::decode_reference(text.as_str()));
+    let (ref_name, ref_bands) = match saved {
+        Some((name, bands)) => (name, Some(bands)),
+        None => (String::new(), reference.get()),
+    };
     let ref_status = ui
         .ctx()
         .data(|d| d.get_temp::<String>(egui::Id::new(REF_STATUS_ID)))
@@ -1762,16 +1767,20 @@ fn draw(
             param_pill(ui, "REF", &p.ref_match, MAGENTA, setter);
             param_pill(ui, "GAIN MATCH", &p.gain_match, CYAN, setter);
             if let Some(bands) = ref_bands {
-                tone_sparkline(ui, &bands, MAGENTA).on_hover_text(format!(
-                    "Target curve from {ref_name}:\n{}",
-                    band_summary(&bands)
-                ));
+                let source = if ref_name.is_empty() {
+                    "a saved reference".to_string()
+                } else {
+                    ref_name.clone()
+                };
+                tone_sparkline(ui, &bands, MAGENTA)
+                    .on_hover_text(format!("Target curve from {source}:\n{}", band_summary(&bands)));
                 if ui.small_button("×").on_hover_text("Clear reference").clicked() {
                     reference.clear();
-                    ui.ctx().data_mut(|d| {
-                        d.remove::<String>(egui::Id::new(REF_NAME_ID));
-                        d.remove::<String>(egui::Id::new(REF_STATUS_ID));
-                    });
+                    if let Ok(mut saved) = p.reference.lock() {
+                        saved.clear();
+                    }
+                    ui.ctx()
+                        .data_mut(|d| d.remove::<String>(egui::Id::new(REF_STATUS_ID)));
                 }
             } else if ref_status.is_empty() {
                 ui.label(small("DROP REF WAV", DIM)).on_hover_text(format!(
@@ -1823,7 +1832,7 @@ fn draw(
                         ("HELD".to_string(), EMERALD)
                     };
                     ui.label(RichText::new(status).monospace().size(10.0).color(status_col))
-                        .on_hover_text("HOLD listens to 10 s of non-silent audio, sets the suggestion once and keeps it. Off: follows the music every 200 ms.");
+                        .on_hover_text("HOLD learns from 10 s of the loudest non-silent passage, sets the suggestion once and keeps it. A section 6 dB louder for 600 ms restarts the window. Off: follows the music every 200 ms.");
                 });
                 ui.add_space(3.0);
                 ui.horizontal(|ui| {

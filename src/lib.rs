@@ -14,7 +14,7 @@ use neural_master_dsp::{
     DEFAULT_TARGET_DB, LOOKAHEAD_SAMPLES,
 };
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 mod editor;
 mod meters;
@@ -32,20 +32,51 @@ const HIST_LEN: usize = 150;
 const LEARN_STEPS: usize = 50;
 /// The analyzer reports silence as its -40 dB floor.
 const LEARN_GATE_DB: f32 = -39.5;
+/// A passage this much louder than the one being learned replaces it, so hold learns from the
+/// loudest part of the track instead of wherever playback happened to start.
+const LEARN_LOUDER_DB: f32 = 6.0;
+/// The louder passage has to last this many intervals (600 ms) before the window restarts, so a
+/// single transient does not throw away the measurement.
+const LEARN_RESTART_STEPS: u8 = 3;
+/// Blocks this far below the passage being learned are skipped instead of averaged in, so a quiet
+/// intro or a breakdown does not drag the measurement down.
+const LEARN_SPREAD_DB: f32 = 6.0;
 
-/// Averages the first `LEARN_STEPS` non-silent snapshots after hold is switched on, so the
-/// settings come from one stable measurement instead of following the music.
+/// Averages `LEARN_STEPS` non-silent snapshots from one passage, so the settings come from one
+/// stable measurement instead of following the music. The passage is the loudest one seen: a
+/// sustained step up restarts the window, and blocks well below it do not count.
 #[derive(Default)]
 struct Learner {
     sum: [f32; N_FEATURES],
     count: usize,
     done: bool,
+    /// Level of the passage being learned.
+    anchor_db: f32,
+    /// Consecutive intervals above `anchor_db + LEARN_LOUDER_DB`.
+    louder: u8,
 }
 
 impl Learner {
     /// Returns the averaged features once, on the step that completes the window.
     fn push(&mut self, f: &Features) -> Option<Features> {
         if self.done || f.loudness_db <= LEARN_GATE_DB {
+            return None;
+        }
+        if self.count == 0 {
+            self.anchor_db = f.loudness_db;
+            self.louder = 0;
+        } else if f.loudness_db > self.anchor_db + LEARN_LOUDER_DB {
+            self.louder += 1;
+            if self.louder >= LEARN_RESTART_STEPS {
+                self.sum = [0.0; N_FEATURES];
+                self.count = 0;
+                self.anchor_db = f.loudness_db;
+                self.louder = 0;
+            }
+        } else {
+            self.louder = 0;
+        }
+        if self.count > 0 && f.loudness_db < self.anchor_db - LEARN_SPREAD_DB {
             return None;
         }
         for (s, v) in self.sum.iter_mut().zip(f.as_array()) {
@@ -56,7 +87,9 @@ impl Learner {
             return None;
         }
         self.done = true;
-        Some(Features::from_array(self.sum.map(|s| s / LEARN_STEPS as f32)))
+        Some(Features::from_array(
+            self.sum.map(|s| s / self.count as f32),
+        ))
     }
 }
 
@@ -235,6 +268,38 @@ impl Telemetry {
     }
 }
 
+/// Encode a loaded reference for the session state: `v1|<file name>|<b0>,<b1>,...`.
+/// The name is everything between the prefix and the last `|`, so a name may contain `|`.
+pub fn encode_reference(name: &str, bands: &[f32; N_BANDS]) -> String {
+    let mut out = format!("v1|{name}|");
+    for (i, band) in bands.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&format!("{band:.2}"));
+    }
+    out
+}
+
+/// Parse what [`encode_reference`] wrote. Anything malformed decodes to `None` rather than a
+/// half-applied target.
+pub fn decode_reference(text: &str) -> Option<(String, [f32; N_BANDS])> {
+    let rest = text.strip_prefix("v1|")?;
+    let (name, values) = rest.rsplit_once('|')?;
+    let parts: Vec<&str> = values.split(',').collect();
+    if parts.len() != N_BANDS {
+        return None;
+    }
+    let mut bands = [0.0f32; N_BANDS];
+    for (band, part) in bands.iter_mut().zip(parts) {
+        *band = part.trim().parse().ok()?;
+        if !band.is_finite() {
+            return None;
+        }
+    }
+    Some((name.to_string(), bands))
+}
+
 #[derive(Params)]
 pub struct NeuralMasterParams {
     #[persist = "editor-state-v2"]
@@ -270,7 +335,7 @@ pub struct NeuralMasterParams {
     pub bypass: BoolParam,
     #[id = "gain_match"]
     pub gain_match: BoolParam,
-    /// Match the loaded reference master's low/mid/high balance with the EQ.
+    /// Match the ten-band tone target (the loaded reference, or the built-in master curve).
     #[id = "ref_match"]
     pub ref_match: BoolParam,
     /// Per-module bypass: the module's controls (and the AI's suggestion for them) become neutral.
@@ -282,6 +347,11 @@ pub struct NeuralMasterParams {
     pub bypass_img: BoolParam,
     #[id = "bypass_max"]
     pub bypass_max: BoolParam,
+
+    /// The loaded reference master, saved with the session so a reopened project keeps its target
+    /// curve. Encoded by [`encode_reference`]; empty when no reference is loaded.
+    #[persist = "reference"]
+    pub reference: Arc<Mutex<String>>,
 }
 
 fn db_param(name: &'static str, min: f32, max: f32, default: f32) -> FloatParam {
@@ -325,6 +395,7 @@ impl Default for NeuralMasterParams {
             bypass_dyn: BoolParam::new("Dynamics Bypass", false),
             bypass_img: BoolParam::new("Imager Bypass", false),
             bypass_max: BoolParam::new("Maximizer Bypass", false),
+            reference: Arc::new(Mutex::new(String::new())),
         }
     }
 }
@@ -578,6 +649,18 @@ impl Plugin for NeuralMaster {
         self.chain.prepare(sr);
         self.matcher.prepare(sr);
         self.tone.set_sample_rate(sr);
+        // A session reload restores the persisted reference before this runs, so the target curve
+        // is available from the first buffer.
+        let restored = self
+            .params
+            .reference
+            .lock()
+            .ok()
+            .and_then(|text| decode_reference(text.as_str()));
+        match restored {
+            Some((_, bands)) => self.reference.set(bands),
+            None => self.reference.clear(),
+        }
         // Every path, the wire and bypass included, is delayed by the lookahead. Report it so the
         // DAW can compensate.
         context.set_latency_samples(LOOKAHEAD_SAMPLES as u32);
@@ -848,6 +931,65 @@ mod tests {
         let learned = learner.push(&at(-15.0)).expect("window complete");
         assert!((learned.loudness_db - -15.0).abs() < 0.3, "{}", learned.loudness_db);
         assert!(learner.push(&at(-5.0)).is_none(), "learns only once");
+    }
+
+    #[test]
+    fn hold_restarts_on_a_louder_passage_and_skips_a_quiet_one() {
+        let mut learner = Learner::default();
+        let at = |loudness_db: f32| Features { loudness_db, ..Features::default() };
+
+        // A quiet intro at -30 dB: accepted, but replaced once the body arrives.
+        for _ in 0..20 {
+            assert!(learner.push(&at(-30.0)).is_none());
+        }
+        assert_eq!(learner.count, 20);
+
+        // The body is 10 dB louder. The first blocks are averaged in as usual; only a sustained
+        // step up restarts the window.
+        for _ in 0..LEARN_RESTART_STEPS - 1 {
+            assert!(learner.push(&at(-20.0)).is_none());
+        }
+        assert_eq!(learner.count, 22, "a short step up must not restart the window");
+        learner.push(&at(-20.0));
+        assert_eq!(learner.count, 1, "the sustained step up restarts the window");
+
+        // A breakdown 10 dB below the body is skipped rather than averaged in.
+        for _ in 0..10 {
+            assert!(learner.push(&at(-30.0)).is_none());
+        }
+        assert_eq!(learner.count, 1, "quiet blocks must not count");
+
+        for _ in 0..LEARN_STEPS - 2 {
+            assert!(learner.push(&at(-20.0)).is_none());
+        }
+        let learned = learner.push(&at(-20.0)).expect("window complete");
+        assert!(
+            (learned.loudness_db - -20.0).abs() < 1e-4,
+            "the learned level must come from the loud passage: {}",
+            learned.loudness_db
+        );
+    }
+
+    #[test]
+    fn a_reference_survives_the_session_round_trip() {
+        let bands = [
+            -14.5, -8.6, -6.9, -7.3, -8.0, -10.1, -12.9, -16.5, -19.6, -29.0,
+        ];
+        let text = encode_reference("mix|v2 (final).wav", &bands);
+        let (name, decoded) = decode_reference(&text).expect("round trip");
+        assert_eq!(name, "mix|v2 (final).wav");
+        for (a, b) in decoded.iter().zip(bands) {
+            assert!((a - b).abs() < 0.01, "{a} vs {b}");
+        }
+
+        assert_eq!(decode_reference(""), None, "no reference");
+        assert_eq!(decode_reference("v1|name"), None, "no band list");
+        assert_eq!(decode_reference("v1|name|1,2,3"), None, "wrong band count");
+        assert_eq!(
+            decode_reference("v1|name|1,2,3,4,5,6,7,8,9,nan"),
+            None,
+            "non-finite band"
+        );
     }
 
     #[test]

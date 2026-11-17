@@ -117,8 +117,11 @@ Results (`render --strength 1`, integrated, built-in set):
 - The Phase B level loop keeps running in both modes; it moves level only, slowly.
 - Tested: silence is skipped, the average is used, and it learns only once. The settings cannot
   move after learning (there is only one inference), so `render` was not extended to measure it.
-- Not built: picking the *loudest* 10 s. It takes the first 10 s of non-silent audio, so start
-  HOLD during a representative section.
+- Built 2026-11-18: the window follows the loudest passage instead of the first one. A section
+  6 dB above the passage being learned that lasts 600 ms (3 intervals) restarts the window; blocks
+  more than 6 dB below it are skipped rather than averaged in. A quiet intro or a breakdown no
+  longer drags the measurement down, and the progress readout falls back when a louder section
+  restarts learning.
 
 ## Phase D: limiter (built 2026-11-12)
 
@@ -191,18 +194,17 @@ Was: one-pole splits at 200 Hz and 4 kHz (6 dB/octave), so each band leaked wide
 
 ## Phase G-lite: reference 3-band match (built 2026-11-18)
 
-A stopgap before Phase G, using the existing three-band analyzer and EQ. Kept for the UI path
-(the editor still measures a dropped file this way for its summary), superseded by Phase G below.
+A stopgap before Phase G, using the then-three-band analyzer and EQ. Superseded by Phase G below;
+kept here as history because the editor's drop-to-measure path started as this.
 
-- The editor accepts a dropped WAV, measures its low/mid/high balance with the runtime
-  `Analyzer` (first 60 s) and publishes it through `ReferenceTarget`.
-- While `ref_match` is on, a ±3 dB per-band EQ correction moved the current input towards that
-  balance (24 dB per unit ratio difference). Superseded by Phase G's `fit_eq_gains`, which fits
-  a ten-band error instead of three ratios.
-- Tested: matching targets give zero, a bass-light mix gets low gain, a mid/high-heavy mix gets
-  cuts, and the correction clamps at ±3 dB. The editor test covers the dropped-WAV reader.
-- Limits: input-only, no output feedback; three wide bands; the reference is not persisted and
-  drag-and-drop is the only loader. Phase G replaces it with a 10-band target curve.
+- The editor accepted a dropped WAV, measured its low/mid/high balance with the runtime
+  `Analyzer` (first 60 s) and published it through `ReferenceTarget`.
+- While `ref_match` was on, a ±3 dB per-band EQ correction moved the current input towards that
+  balance (24 dB per unit ratio difference, `features::reference_eq_gains`).
+- Limits were: input-only, no output feedback; three wide bands; the reference was not persisted
+  and drag-and-drop was the only loader.
+- Removed 2026-11-18: `reference_eq_gains` is gone, `ReferenceTarget` carries a ten-band curve,
+  and the editor measures dropped files with `ToneMeter` instead of the three-band analyzer.
 
 ## Phase G: tonal-balance target (built 2026-11-18, three-band actuator)
 
@@ -217,15 +219,16 @@ ten-band curve.
   `data/ozone/out` land within 3 dB of it on every band, so two corpora agree.
 - The editor measures a dropped WAV with the same meter (first 60 s) and publishes the curve
   through `ReferenceTarget`; the header draws it as a ten-bar sparkline and `×` clears it.
+- The reference is persisted with the session (`#[persist = "reference"]`, `v1|name|b0..b9`) and
+  restored in `initialize`, so a reopened project keeps its target curve and file name.
 - While `ref_match` is on the fitted gains replace the model's EQ, so the two corrections cannot
   stack; glue, width and gain staging still come from the model.
 - Tested: a tone lands in its own band, the fit recovers a known gain set within 0.15 dB, a
-  single-band spike stays inside the limit, and a bass-heavy synthetic mix moves measurably
-  towards the target through the real chain.
+  single-band spike stays inside the limit, a bass-heavy synthetic mix moves measurably
+  towards the target through the real chain, and the reference string round-trips (including a
+  name with `|` and malformed input).
 - Not built: a ten-band actuator — the chain still has three filters, so a ten-band target is
-  approximated rather than matched band for band. No genre curves, and the reference is still
-  not persisted with the session. The MLP still supplies the suggestion the correction is
-  added to.
+  approximated rather than matched band for band. No genre curves.
 
 ## Phase H: imager (built 2026-11-18)
 
