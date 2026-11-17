@@ -5,31 +5,35 @@ use crate::{lerp, NeuralMasterParams, Telemetry, HIST_LEN};
 use nih_plug::prelude::*;
 use nih_plug_egui::create_egui_editor;
 use nih_plug_egui::egui::{
-    self, pos2, vec2, Align2, Color32, FontId, Rect, RichText, Sense, Stroke, Ui,
+    self, pos2, vec2, Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, Ui,
 };
-use nih_plug_egui::widgets;
+use std::f32::consts::{FRAC_1_SQRT_2, PI, TAU};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-// Analyzer look after Flux Pure Analyzer: near-black panes, thin grid, monospace readouts,
-// green/yellow/red level meters.
-const BG: Color32 = Color32::from_rgb(0x0b, 0x0d, 0x10);
-const PANEL: Color32 = Color32::from_rgb(0x15, 0x18, 0x1d);
-const TEXT: Color32 = Color32::from_rgb(0xdc, 0xe3, 0xee);
-const DIM: Color32 = Color32::from_rgb(0x74, 0x7e, 0x8e);
-const ACCENT: Color32 = Color32::from_rgb(0x3c, 0xc8, 0xd8);
-const AMBER: Color32 = Color32::from_rgb(0xe6, 0xb0, 0x66);
-const EDGE: Color32 = Color32::from_rgb(0x24, 0x29, 0x31);
-const SPEC: Color32 = Color32::from_rgb(0x6b, 0x8c, 0xff);
-const GREEN: Color32 = Color32::from_rgb(0x3d, 0xd6, 0x8c);
-const YELLOW: Color32 = Color32::from_rgb(0xf2, 0xc9, 0x4c);
-const RED: Color32 = Color32::from_rgb(0xeb, 0x57, 0x57);
+// Midnight glass & neon palette inspired by Flux Pure Analyzer.
+const BG: Color32 = Color32::from_rgb(0x06, 0x08, 0x0c);
+const WELL: Color32 = Color32::from_rgb(0x03, 0x05, 0x08);
+const PANEL: Color32 = Color32::from_rgb(0x0e, 0x12, 0x1a);
+const PANEL_TOP: Color32 = Color32::from_rgb(0x16, 0x1c, 0x28);
+const EDGE: Color32 = Color32::from_rgb(0x22, 0x2b, 0x3a);
+const SPECULAR: Color32 = Color32::from_rgb(0x3a, 0x47, 0x5e);
+const TEXT: Color32 = Color32::from_rgb(0xe8, 0xee, 0xf7);
+const DIM: Color32 = Color32::from_rgb(0x78, 0x85, 0x99);
 
-const RAIL_W: f32 = 150.0;
-const METER_H: f32 = 240.0;
-const MODULE_H: f32 = 124.0;
+const CYAN: Color32 = Color32::from_rgb(0x00, 0xe5, 0xff);
+const VIOLET: Color32 = Color32::from_rgb(0x7c, 0x6c, 0xff);
+const MAGENTA: Color32 = Color32::from_rgb(0xe0, 0x40, 0xfb);
+const EMERALD: Color32 = Color32::from_rgb(0x14, 0xf1, 0x95);
+const AMBER: Color32 = Color32::from_rgb(0xff, 0xb8, 0x4d);
+const YELLOW: Color32 = Color32::from_rgb(0xf7, 0xd1, 0x54);
+const CRIMSON: Color32 = Color32::from_rgb(0xff, 0x38, 0x64);
+
+const RAIL_W: f32 = 168.0;
+const METER_H: f32 = 280.0;
+const MODULE_H: f32 = 112.0;
 const HIST_H: f32 = 60.0;
-const ANALYZER_H: f32 = 190.0;
+const ANALYZER_H: f32 = 220.0;
 
 fn load(field: &AtomicF32) -> f32 {
     field.load(Ordering::Relaxed)
@@ -64,7 +68,7 @@ fn style(ctx: &egui::Context) {
     visuals.override_text_color = Some(TEXT);
     visuals.widgets.noninteractive.bg_fill = PANEL;
     visuals.widgets.noninteractive.bg_stroke.color = EDGE;
-    visuals.selection.bg_fill = ACCENT.gamma_multiply(0.35);
+    visuals.selection.bg_fill = CYAN.gamma_multiply(0.32);
     ctx.set_visuals(visuals);
 }
 
@@ -95,57 +99,285 @@ fn small(text: impl Into<String>, color: Color32) -> RichText {
     RichText::new(text).size(10.0).color(color)
 }
 
-fn panel<R>(ui: &mut Ui, title: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
-    panel_with(
+/// Vertical linear gradient rectangle mesh.
+fn vgrad_rect(painter: &egui::Painter, rect: Rect, top: Color32, bot: Color32) {
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(rect.left_top(), top);
+    mesh.colored_vertex(rect.right_top(), top);
+    mesh.colored_vertex(rect.left_bottom(), bot);
+    mesh.colored_vertex(rect.right_bottom(), bot);
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(1, 3, 2);
+    painter.add(egui::Shape::mesh(mesh));
+}
+
+/// Glass rack card with vertical metallic gradient, top specular lip and optional neon accent bar.
+fn glass_panel<R>(
+    ui: &mut Ui,
+    accent: Option<Color32>,
+    head: impl FnOnce(&mut Ui),
+    add: impl FnOnce(&mut Ui) -> R,
+) -> R {
+    let resp = egui::Frame::default()
+        .fill(Color32::TRANSPARENT)
+        .stroke(Stroke::NONE)
+        .inner_margin(9.0)
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            let top_idx = ui.painter().add(egui::Shape::Noop);
+            head(ui);
+            ui.add_space(4.0);
+            let inner = add(ui);
+            (top_idx, inner)
+        });
+    let rect = resp.response.rect;
+    let (bg_idx, inner) = resp.inner;
+    let p = ui.painter();
+
+    let mut bg_shapes = Vec::with_capacity(5);
+    let mut body = egui::Mesh::default();
+    body.colored_vertex(rect.left_top(), PANEL_TOP);
+    body.colored_vertex(rect.right_top(), PANEL_TOP);
+    body.colored_vertex(rect.left_bottom(), PANEL);
+    body.colored_vertex(rect.right_bottom(), PANEL);
+    body.add_triangle(0, 1, 2);
+    body.add_triangle(1, 3, 2);
+    bg_shapes.push(egui::Shape::mesh(body));
+
+    if let Some(c) = accent {
+        let glow_rect = Rect::from_min_max(rect.min, pos2(rect.right(), (rect.top() + 26.0).min(rect.bottom())));
+        let mut glow = egui::Mesh::default();
+        glow.colored_vertex(glow_rect.left_top(), c.gamma_multiply(0.14));
+        glow.colored_vertex(glow_rect.right_top(), c.gamma_multiply(0.14));
+        glow.colored_vertex(glow_rect.left_bottom(), Color32::TRANSPARENT);
+        glow.colored_vertex(glow_rect.right_bottom(), Color32::TRANSPARENT);
+        glow.add_triangle(0, 1, 2);
+        glow.add_triangle(1, 3, 2);
+        bg_shapes.push(egui::Shape::mesh(glow));
+    }
+
+    bg_shapes.push(egui::Shape::rect_stroke(
+        rect,
+        3.0_f32,
+        Stroke::new(1.0_f32, EDGE),
+        egui::StrokeKind::Inside,
+    ));
+    bg_shapes.push(egui::Shape::line_segment(
+        [pos2(rect.left() + 2.0, rect.top() + 1.0), pos2(rect.right() - 2.0, rect.top() + 1.0)],
+        Stroke::new(1.0_f32, accent.map_or(SPECULAR, |c| c.gamma_multiply(0.85))),
+    ));
+    p.set(bg_idx, egui::Shape::Vec(bg_shapes));
+    inner
+}
+
+fn panel<R>(ui: &mut Ui, title: &str, accent: Option<Color32>, add: impl FnOnce(&mut Ui) -> R) -> R {
+    glass_panel(
         ui,
+        accent,
         |ui| {
-            ui.label(small(title, DIM));
+            ui.horizontal(|ui| {
+                if let Some(c) = accent {
+                    let (dot, _) = ui.allocate_exact_size(vec2(6.0, 10.0), Sense::hover());
+                    ui.painter().circle_filled(dot.center(), 2.5, c);
+                }
+                ui.label(RichText::new(title).size(10.0).strong().color(DIM));
+            });
         },
         add,
     )
 }
 
-fn panel_with<R>(ui: &mut Ui, head: impl FnOnce(&mut Ui), add: impl FnOnce(&mut Ui) -> R) -> R {
-    egui::Frame::default()
-        .fill(PANEL)
-        .stroke(Stroke::new(1.0_f32, EDGE))
-        .corner_radius(2.0_f32)
-        .inner_margin(10.0)
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            head(ui);
-            ui.add_space(4.0);
-            add(ui)
-        })
-        .inner
-}
-
-/// A module card: title with a one-line hover explanation and its bypass button.
+/// A module card: glowing accent header, hover explanation, and bypass pill.
 fn module<R>(
     ui: &mut Ui,
     title: &str,
     tip: &str,
+    accent: Color32,
     bypass: &BoolParam,
     setter: &ParamSetter<'_>,
     add: impl FnOnce(&mut Ui) -> R,
 ) -> R {
+    let bypassed = bypass.value();
+    let card_accent = if bypassed { DIM.gamma_multiply(0.45) } else { accent };
     let head = |ui: &mut Ui| {
         ui.horizontal(|ui| {
-            ui.label(small(title, DIM)).on_hover_text(tip);
+            let (dot, _) = ui.allocate_exact_size(vec2(7.0, 12.0), Sense::hover());
+            let p = ui.painter();
+            if !bypassed {
+                p.circle_filled(dot.center(), 4.5, accent.gamma_multiply(0.25));
+                p.circle_filled(dot.center(), 2.5, accent);
+            } else {
+                p.circle_stroke(dot.center(), 2.5, Stroke::new(1.0_f32, DIM));
+            }
+            ui.label(
+                RichText::new(title)
+                    .size(10.5)
+                    .strong()
+                    .color(if bypassed { DIM } else { TEXT }),
+            )
+            .on_hover_text(tip);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                pill(ui, "BYPASS", bypass, setter);
+                param_pill(ui, "BYP", bypass, CRIMSON, setter);
             });
         });
     };
-    panel_with(ui, head, add)
+    glass_panel(ui, Some(card_accent), head, add)
 }
 
-/// Filled area between `points` and a horizontal baseline, shaded from `base` at the baseline to
-/// `color` at `full` px above it. The shade depends on height only, so neighbouring triangles
-/// agree and steep slopes do not stripe. A polygon would have to be convex,
-/// so this is a triangle strip.
+/// Illuminated glass toggle pill with an LED indicator dot.
+fn neon_pill(
+    ui: &mut Ui,
+    label: &str,
+    active: bool,
+    accent: Color32,
+    height: f32,
+) -> egui::Response {
+    let font = FontId::proportional(10.0);
+    let galley = ui.painter().layout_no_wrap(label.to_string(), font, TEXT);
+    let w = galley.size().x + 22.0;
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, height), Sense::click());
+    let p = ui.painter();
+    let hovered = resp.hovered();
+
+    let fill = if active {
+        accent.gamma_multiply(if hovered { 0.24 } else { 0.16 })
+    } else if hovered {
+        PANEL_TOP
+    } else {
+        WELL
+    };
+    let border = if active {
+        accent.gamma_multiply(0.85)
+    } else if hovered {
+        SPECULAR
+    } else {
+        EDGE
+    };
+    p.rect_filled(rect, 3.0_f32, fill);
+    p.rect_stroke(rect, 3.0_f32, Stroke::new(1.0_f32, border), egui::StrokeKind::Inside);
+
+    let led = pos2(rect.left() + 8.0, rect.center().y);
+    if active {
+        p.circle_filled(led, 4.0, accent.gamma_multiply(0.3));
+        p.circle_filled(led, 2.2, accent);
+    } else {
+        p.circle_filled(led, 2.0, DIM.gamma_multiply(0.4));
+    }
+    p.galley(
+        pos2(rect.left() + 14.0, rect.center().y - galley.size().y * 0.5),
+        galley,
+        if active { TEXT } else { DIM },
+    );
+    resp
+}
+
+fn param_pill(
+    ui: &mut Ui,
+    label: &str,
+    param: &BoolParam,
+    accent: Color32,
+    setter: &ParamSetter<'_>,
+) {
+    let value = param.value();
+    if neon_pill(ui, label, value, accent, 18.0).clicked() {
+        setter.begin_set_parameter(param);
+        setter.set_parameter(param, !value);
+        setter.end_set_parameter(param);
+    }
+}
+
+/// One-shot neon action button (no toggle LED); ignores clicks when disabled.
+fn neon_button(
+    ui: &mut Ui,
+    label: &str,
+    enabled: bool,
+    accent: Color32,
+    height: f32,
+) -> egui::Response {
+    let font = FontId::proportional(10.0);
+    let galley = ui.painter().layout_no_wrap(label.to_string(), font, TEXT);
+    let w = galley.size().x + 18.0;
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, height), sense);
+    let p = ui.painter();
+    let hovered = enabled && resp.hovered();
+    let fill = if enabled {
+        accent.gamma_multiply(if hovered { 0.30 } else { 0.20 })
+    } else {
+        WELL
+    };
+    let border = if enabled {
+        accent.gamma_multiply(if hovered { 1.0 } else { 0.85 })
+    } else {
+        EDGE
+    };
+    p.rect_filled(rect, 3.0_f32, fill);
+    p.rect_stroke(rect, 3.0_f32, Stroke::new(1.0_f32, border), egui::StrokeKind::Inside);
+    p.galley(
+        pos2(rect.center().x - galley.size().x * 0.5, rect.center().y - galley.size().y * 0.5),
+        galley,
+        if enabled { TEXT } else { DIM },
+    );
+    resp
+}
+
+/// Multi-pass neon stroke: outer soft bloom, mid glow, bright core.
+fn glow_line(painter: &egui::Painter, pts: &[Pos2], width: f32, glow: Color32, core: Color32) {
+    if pts.len() < 2 {
+        return;
+    }
+    let owned = pts.to_vec();
+    painter.add(egui::Shape::line(
+        owned.clone(),
+        Stroke::new(width * 3.4, glow.gamma_multiply(0.14)),
+    ));
+    painter.add(egui::Shape::line(
+        owned.clone(),
+        Stroke::new(width * 1.8, glow.gamma_multiply(0.32)),
+    ));
+    painter.add(egui::Shape::line(
+        owned,
+        Stroke::new(width, core),
+    ));
+}
+
+fn spectrum_color(t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    if t < 0.45 {
+        VIOLET.lerp_to_gamma(CYAN, t / 0.45)
+    } else if t < 0.82 {
+        CYAN.lerp_to_gamma(Color32::from_rgb(0x9a, 0xf8, 0xff), (t - 0.45) / 0.37)
+    } else {
+        Color32::from_rgb(0x9a, 0xf8, 0xff).lerp_to_gamma(MAGENTA, (t - 0.82) / 0.18 * 0.65)
+    }
+}
+
+/// Triangulates a vertex-pair strip into a mesh shape.
+fn strip_mesh(mut mesh: egui::Mesh) -> egui::Shape {
+    for i in 0..(mesh.vertices.len() as u32 / 2).saturating_sub(1) {
+        let a = 2 * i;
+        mesh.add_triangle(a, a + 1, a + 2);
+        mesh.add_triangle(a + 1, a + 3, a + 2);
+    }
+    egui::Shape::mesh(mesh)
+}
+
+/// Multi-stop luminous spectrum fill from `base_y` up to `points`.
+fn spectrum_fill(points: &[Pos2], base_y: f32, height: f32) -> egui::Shape {
+    let mut mesh = egui::Mesh::default();
+    let floor_col = VIOLET.gamma_multiply(0.03);
+    for pt in points {
+        let shade = ((base_y - pt.y).max(0.0) / height).clamp(0.0, 1.0);
+        let top_col = spectrum_color(shade).gamma_multiply(0.18 + 0.50 * shade);
+        mesh.colored_vertex(pos2(pt.x, base_y), floor_col);
+        mesh.colored_vertex(*pt, top_col);
+    }
+    strip_mesh(mesh)
+}
+
+/// Filled area between `points` and a horizontal baseline, shaded from `base` to `color`.
 fn fill_between(
-    points: &[egui::Pos2],
+    points: &[Pos2],
     base_y: f32,
     color: Color32,
     base: Color32,
@@ -157,39 +389,216 @@ fn fill_between(
         mesh.colored_vertex(pos2(pt.x, base_y), base);
         mesh.colored_vertex(*pt, base.lerp_to_gamma(color, shade));
     }
-    for i in 0..points.len() as u32 - 1 {
-        let a = 2 * i;
-        mesh.add_triangle(a, a + 1, a + 2);
-        mesh.add_triangle(a + 1, a + 3, a + 2);
-    }
-    egui::Shape::mesh(mesh)
+    strip_mesh(mesh)
 }
 
-/// A label over a monospace readout.
-fn metric(ui: &mut Ui, label: &str, value: String, color: Color32) {
-    ui.label(small(label, DIM));
-    ui.label(RichText::new(value).monospace().size(13.0).color(color));
+fn arc_points(center: Pos2, radius: f32, a0: f32, a1: f32, steps: usize) -> Vec<Pos2> {
+    (0..=steps)
+        .map(|i| {
+            let a = a0 + (a1 - a0) * (i as f32 / steps as f32);
+            pos2(center.x + radius * a.cos(), center.y + radius * a.sin())
+        })
+        .collect()
 }
 
-fn pill(ui: &mut Ui, label: &str, param: &BoolParam, setter: &ParamSetter<'_>) {
-    let value = param.value();
-    if ui.selectable_label(value, label).clicked() {
+/// Shared single-gesture drag, Shift fine-tune and double-click reset for knobs and sliders.
+fn drag_param(
+    ui: &Ui,
+    resp: &egui::Response,
+    id_salt: &str,
+    param: &FloatParam,
+    delta: f32,
+    sens: f32,
+    setter: &ParamSetter<'_>,
+) {
+    let id = ui.make_persistent_id(id_salt);
+    if resp.drag_started() {
         setter.begin_set_parameter(param);
-        setter.set_parameter(param, !value);
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(id, param.unmodulated_normalized_value()));
+    } else if resp.double_clicked() {
+        let def = param.default_normalized_value();
+        setter.begin_set_parameter(param);
+        ui.ctx().data_mut(|d| d.insert_temp(id, def));
+        setter.set_parameter_normalized(param, def);
+        setter.end_set_parameter(param);
+        return;
+    }
+    if resp.dragged() && delta.abs() > 0.0 {
+        let fine = ui.input(|i| i.modifiers.shift);
+        let scale = if fine { sens * 4.0 } else { sens };
+        let prev = ui
+            .ctx()
+            .data(|d| d.get_temp::<f32>(id))
+            .unwrap_or_else(|| param.unmodulated_normalized_value());
+        let next = (prev + delta / scale).clamp(0.0, 1.0);
+        ui.ctx().data_mut(|d| d.insert_temp(id, next));
+        setter.set_parameter_normalized(param, next);
+    }
+    if resp.drag_stopped() {
         setter.end_set_parameter(param);
     }
 }
 
-fn slider(ui: &mut Ui, label: &str, param: &FloatParam, setter: &ParamSetter<'_>) {
-    ui.label(small(label, DIM));
-    ui.add(widgets::ParamSlider::for_param(param, setter).with_width(84.0));
+/// Hardware-style illuminated rotary knob with optional AI ghost target indicator.
+#[allow(clippy::too_many_arguments)]
+fn rotary_knob(
+    ui: &mut Ui,
+    id_salt: &str,
+    label: &str,
+    param: &FloatParam,
+    ai_plain: Option<f32>,
+    accent: Color32,
+    bipolar: bool,
+    center_plain: f32,
+    diameter: f32,
+    dimmed: bool,
+    setter: &ParamSetter<'_>,
+) -> Rect {
+    let active_col = if dimmed { DIM } else { accent };
+    let col_w = diameter.max(44.0);
+    ui.allocate_ui_with_layout(vec2(col_w, diameter + 30.0), egui::Layout::top_down(egui::Align::Center), |ui| {
+        ui.set_width(col_w);
+        ui.spacing_mut().item_spacing.y = 2.0;
+        ui.label(RichText::new(label).size(9.5).strong().color(DIM));
+
+        let (rect, resp) = ui.allocate_exact_size(vec2(diameter, diameter), Sense::click_and_drag());
+        let resp = resp.on_hover_cursor(egui::CursorIcon::ResizeVertical);
+        drag_param(ui, &resp, id_salt, param, -resp.drag_delta().y, 140.0, setter);
+
+        let norm = param.unmodulated_normalized_value().clamp(0.0, 1.0);
+        let a_start = 0.75 * PI;
+        let a_sweep = 1.5 * PI;
+        let angle = |n: f32| a_start + n.clamp(0.0, 1.0) * a_sweep;
+
+        let p = ui.painter();
+        let c = rect.center();
+        let outer_r = diameter * 0.44;
+        let cap_r = diameter * 0.30;
+        let hovered = resp.hovered() || resp.dragged();
+
+        for i in 0..=8 {
+            let a = angle(i as f32 / 8.0);
+            let p0 = pos2(c.x + (outer_r + 2.5) * a.cos(), c.y + (outer_r + 2.5) * a.sin());
+            let p1 = pos2(c.x + (outer_r + 4.5) * a.cos(), c.y + (outer_r + 4.5) * a.sin());
+            p.line_segment([p0, p1], Stroke::new(1.0_f32, EDGE));
+        }
+
+        let track = arc_points(c, outer_r, a_start, a_start + a_sweep, 28);
+        p.add(egui::Shape::line(
+            track.clone(),
+            Stroke::new(3.5_f32, WELL),
+        ));
+        p.add(egui::Shape::line(
+            track,
+            Stroke::new(1.0_f32, active_col.gamma_multiply(0.16)),
+        ));
+
+        let origin_norm = if bipolar {
+            param.preview_normalized(center_plain)
+        } else {
+            0.0
+        };
+        if bipolar {
+            let oa = angle(origin_norm);
+            let t0 = pos2(c.x + (outer_r - 2.5) * oa.cos(), c.y + (outer_r - 2.5) * oa.sin());
+            let t1 = pos2(c.x + (outer_r + 3.0) * oa.cos(), c.y + (outer_r + 3.0) * oa.sin());
+            p.line_segment([t0, t1], Stroke::new(1.2_f32, SPECULAR));
+        }
+        let (n0, n1) = (origin_norm.min(norm), origin_norm.max(norm));
+        if (n1 - n0) > 0.004 {
+            let arc = arc_points(c, outer_r, angle(n0), angle(n1), 24);
+            glow_line(p, &arc, 2.5, active_col, active_col);
+        }
+
+        if let Some(ai) = ai_plain {
+            let an = param.preview_normalized(ai).clamp(0.0, 1.0);
+            let aa = angle(an);
+            let marker = pos2(c.x + (outer_r + 3.5) * aa.cos(), c.y + (outer_r + 3.5) * aa.sin());
+            p.circle_filled(marker, 3.2, AMBER.gamma_multiply(0.35));
+            p.circle_filled(marker, 1.8, AMBER);
+        }
+
+        if hovered {
+            p.circle_filled(c, cap_r + 3.0, active_col.gamma_multiply(0.14));
+        }
+        p.circle_filled(c, cap_r, PANEL);
+        p.circle_filled(c, cap_r - 2.0, PANEL_TOP);
+        p.circle_stroke(c, cap_r - 2.5, Stroke::new(1.0_f32, BG.gamma_multiply(0.65)));
+        p.circle_stroke(
+            c,
+            cap_r,
+            Stroke::new(1.2_f32, if hovered { active_col } else { SPECULAR }),
+        );
+
+        let va = angle(norm);
+        let n_in = pos2(c.x + cap_r * 0.28 * va.cos(), c.y + cap_r * 0.28 * va.sin());
+        let n_out = pos2(c.x + (cap_r - 1.5) * va.cos(), c.y + (cap_r - 1.5) * va.sin());
+        p.line_segment([n_in, n_out], Stroke::new(2.2_f32, if dimmed { DIM } else { TEXT }));
+
+        let val_text = param.normalized_value_to_string(norm, true);
+        ui.label(
+            RichText::new(val_text)
+                .monospace()
+                .size(10.0)
+                .color(if hovered { TEXT } else if dimmed { DIM } else { active_col }),
+        );
+        rect
+    }).inner
+}
+
+/// Sleek glowing horizontal slider with embedded monospace readout.
+fn neon_slider(
+    ui: &mut Ui,
+    id_salt: &str,
+    param: &FloatParam,
+    accent: Color32,
+    width: f32,
+    setter: &ParamSetter<'_>,
+) -> Rect {
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, 18.0), Sense::click_and_drag());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
+    drag_param(ui, &resp, id_salt, param, resp.drag_delta().x, width, setter);
+
+    let norm = param.unmodulated_normalized_value().clamp(0.0, 1.0);
+    let p = ui.painter();
+    let hovered = resp.hovered() || resp.dragged();
+    p.rect_filled(rect, 3.0_f32, WELL);
+    p.rect_stroke(
+        rect,
+        3.0_f32,
+        Stroke::new(1.0_f32, if hovered { SPECULAR } else { EDGE }),
+        egui::StrokeKind::Inside,
+    );
+
+    let fill_x = rect.left() + norm * rect.width();
+    if norm > 0.01 {
+        let fill = Rect::from_min_max(rect.min, pos2(fill_x, rect.bottom())).shrink(1.0);
+        p.rect_filled(fill, 2.0_f32, accent.gamma_multiply(0.28));
+        p.line_segment(
+            [pos2(fill.left(), fill.bottom() - 1.0), pos2(fill.right(), fill.bottom() - 1.0)],
+            Stroke::new(1.5_f32, accent),
+        );
+    }
+    p.line_segment(
+        [pos2(fill_x, rect.top() + 2.0), pos2(fill_x, rect.bottom() - 2.0)],
+        Stroke::new(2.0_f32, TEXT),
+    );
+    p.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        param.normalized_value_to_string(norm, true),
+        FontId::monospace(10.0),
+        TEXT,
+    );
+    rect
 }
 
 fn db_string(v: f32) -> String {
     if v >= 0.0 {
-        format!("+{v:.1} dB")
+        format!("+{v:.1}")
     } else {
-        format!("{v:.1} dB")
+        format!("{v:.1}")
     }
 }
 
@@ -202,7 +611,6 @@ fn amp_db(amplitude: f32) -> f32 {
 }
 
 /// Magnitude of the chain's parallel band split (200 Hz / 4 kHz one-poles) at `f`.
-/// Analog prototype of the digital one-poles: display only, slightly off near Nyquist.
 fn eq_db(f: f32, low_db: f32, mid_db: f32, high_db: f32) -> f32 {
     let gain = |db: f32| 10f32.powf(db / 20.0);
     let (gl, gm, gh) = (gain(low_db), gain(mid_db), gain(high_db));
@@ -213,7 +621,6 @@ fn eq_db(f: f32, low_db: f32, mid_db: f32, high_db: f32) -> f32 {
     };
     let (ar, ai) = pole(200.0);
     let (br, bi) = pole(4000.0);
-    // low*a + mid*(b - a) + high*(1 - b)
     let re = gh + (gm - gh) * br + (gl - gm) * ar;
     let im = (gm - gh) * bi + (gl - gm) * ai;
     10.0 * (re * re + im * im).max(1e-12).log10()
@@ -228,82 +635,34 @@ fn eq_display(
 ) {
     const DB_RANGE: f32 = 15.0;
     const POINTS: usize = 96;
-    // Fixed dBFS window for the spectrum; its own scale, unrelated to the EQ dB axis.
     const SPEC_FLOOR_DB: f32 = -90.0;
     const SPEC_CEIL_DB: f32 = -10.0;
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), ANALYZER_H), Sense::hover());
+
+    let (rect, canvas_resp) =
+        ui.allocate_exact_size(vec2(ui.available_width(), ANALYZER_H), Sense::hover());
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 2.0_f32, BG);
-    painter.rect_stroke(rect, 2.0_f32, Stroke::new(1.0_f32, EDGE), egui::StrokeKind::Inside);
+    vgrad_rect(&painter, rect, Color32::from_rgb(0x07, 0x0a, 0x10), WELL);
+    painter.rect_stroke(rect, 3.0_f32, Stroke::new(1.0_f32, EDGE), egui::StrokeKind::Inside);
 
     let x = |f: f32| rect.left() + (f / 20.0).ln() / 1000f32.ln() * rect.width();
+    let inv_x = |px: f32| 20.0 * 1000f32.powf(((px - rect.left()) / rect.width()).clamp(0.0, 1.0));
     let y = |db: f32| rect.center().y - db / DB_RANGE * rect.height() * 0.5;
-    let font = FontId::proportional(10.0);
-
-    // Output spectrum, behind everything else.
     let sy = |db: f32| {
         let frac = (db - SPEC_FLOOR_DB) / (SPEC_CEIL_DB - SPEC_FLOOR_DB);
         rect.bottom() - frac.clamp(0.0, 1.0) * rect.height()
     };
-    let trace = |db: &[f32; spectrum::POINTS]| -> Vec<egui::Pos2> {
-        (0..spectrum::POINTS)
-            .map(|i| pos2(x(spectrum::freq(i)), sy(db[i])))
-            .collect()
-    };
-    let spec_pts = trace(&spec.db);
-    painter.add(fill_between(
-        &spec_pts,
-        rect.bottom(),
-        SPEC.gamma_multiply(0.6),
-        SPEC.gamma_multiply(0.03),
-        rect.height(),
-    ));
-    // A wide faint stroke under the trace reads as glow.
-    painter.add(egui::Shape::line(
-        spec_pts.clone(),
-        Stroke::new(4.0_f32, SPEC.gamma_multiply(0.18)),
-    ));
-    painter.add(egui::Shape::line(spec_pts, Stroke::new(1.5_f32, SPEC)));
-    painter.add(egui::Shape::line(
-        trace(&spec.peak),
-        Stroke::new(1.0_f32, TEXT.gamma_multiply(0.45)),
-    ));
-    for db in [-40.0, -60.0, -80.0_f32] {
-        painter.text(
-            pos2(rect.left() + 4.0, sy(db) - 1.0),
-            Align2::LEFT_BOTTOM,
-            format!("{db:.0}"),
-            FontId::monospace(9.0),
-            SPEC.gamma_multiply(0.7),
-        );
-    }
+    let font = FontId::proportional(9.5);
+    let mono = FontId::monospace(9.0);
 
-    // Tonal balance: measured band energy behind the curve.
-    let bands = [
-        ("LOW", &t.low, 20.0, 200.0),
-        ("MID", &t.mid, 200.0, 4000.0),
-        ("HIGH", &t.high, 4000.0, 20_000.0),
-    ];
-    for (name, field, f0, f1) in bands {
-        let v = load(field).clamp(0.0, 1.0);
-        let top = rect.bottom() - v * rect.height() * 0.3;
-        let bar = Rect::from_min_max(pos2(x(f0) + 1.0, top), pos2(x(f1) - 1.0, rect.bottom()));
-        painter.rect_filled(bar, 0.0_f32, ACCENT.gamma_multiply(0.07));
-        painter.text(
-            pos2(bar.center().x, rect.bottom() - 4.0),
-            Align2::CENTER_BOTTOM,
-            format!("{name} {:.0}%", v * 100.0),
-            font.clone(),
-            DIM,
-        );
-    }
-
-    // Log grid: every 1-2-3..9 step, decades stronger.
     for decade in [10.0, 100.0, 1000.0, 10_000.0_f32] {
         for m in 1..10 {
             let f = decade * m as f32;
             if f > 20.0 && f < 20_000.0 {
-                let color = if m == 1 { EDGE } else { EDGE.gamma_multiply(0.45) };
+                let color = if m == 1 {
+                    SPECULAR.gamma_multiply(0.55)
+                } else {
+                    EDGE.gamma_multiply(0.45)
+                };
                 painter.line_segment(
                     [pos2(x(f), rect.top()), pos2(x(f), rect.bottom())],
                     Stroke::new(1.0_f32, color),
@@ -311,27 +670,148 @@ fn eq_display(
             }
         }
     }
-    for (f, label) in [(50.0, "50"), (100.0, "100"), (200.0, "200"), (500.0, "500"), (1000.0, "1k"), (2000.0, "2k"), (5000.0, "5k"), (10_000.0, "10k")] {
-        painter.text(
-            pos2(x(f) + 3.0, rect.top() + 3.0),
-            Align2::LEFT_TOP,
-            label,
-            font.clone(),
-            DIM,
-        );
-    }
     for db in [-12.0, -6.0, 0.0, 6.0, 12.0_f32] {
-        let color = if db == 0.0 { DIM } else { EDGE };
+        let color = if db == 0.0 {
+            SPECULAR.gamma_multiply(0.8)
+        } else {
+            EDGE.gamma_multiply(0.7)
+        };
         painter.line_segment(
             [pos2(rect.left(), y(db)), pos2(rect.right(), y(db))],
             Stroke::new(1.0_f32, color),
         );
+    }
+
+    let trace = |db: &[f32; spectrum::POINTS]| -> Vec<Pos2> {
+        (0..spectrum::POINTS)
+            .map(|i| pos2(x(spectrum::freq(i)), sy(db[i])))
+            .collect()
+    };
+    let spec_pts = trace(&spec.db);
+    let peak_pts = trace(&spec.peak);
+    painter.add(spectrum_fill(&spec_pts, rect.bottom(), rect.height()));
+
+    let mut wake = egui::Mesh::default();
+    for (sp, pk) in spec_pts.iter().zip(&peak_pts) {
+        wake.colored_vertex(*pk, CYAN.gamma_multiply(0.09));
+        wake.colored_vertex(*sp, Color32::TRANSPARENT);
+    }
+    painter.add(strip_mesh(wake));
+
+    glow_line(
+        &painter,
+        &spec_pts,
+        1.5,
+        VIOLET.lerp_to_gamma(CYAN, 0.5),
+        Color32::from_rgb(0x9a, 0xf6, 0xff),
+    );
+    painter.add(egui::Shape::line(
+        peak_pts,
+        Stroke::new(1.0_f32, CYAN.gamma_multiply(0.45)),
+    ));
+
+    let hud_badge = |right_top: Pos2, txt: String, accent: Color32, text_col: Color32| {
+        let galley = painter.layout_no_wrap(txt, mono.clone(), text_col);
+        let box_rect = Rect::from_min_size(
+            pos2(right_top.x - galley.size().x - 8.0, right_top.y - 2.0),
+            vec2(galley.size().x + 10.0, galley.size().y + 4.0),
+        );
+        painter.rect_filled(box_rect, 2.5_f32, WELL.gamma_multiply(0.88));
+        painter.rect_stroke(
+            box_rect,
+            2.5_f32,
+            Stroke::new(1.0_f32, accent.gamma_multiply(0.45)),
+            egui::StrokeKind::Inside,
+        );
+        painter.galley(
+            pos2(right_top.x - galley.size().x - 3.0, right_top.y),
+            galley,
+            text_col,
+        );
+    };
+
+    if let Some((peak_i, &peak_db)) = spec
+        .db
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1))
+    {
+        if peak_db > SPEC_FLOOR_DB + 2.0 {
+            let pf = spectrum::freq(peak_i);
+            let pt = pos2(x(pf), sy(peak_db));
+            painter.circle_filled(pt, 5.0, MAGENTA.gamma_multiply(0.28));
+            painter.circle_filled(pt, 2.2, TEXT);
+            let f_txt = if pf >= 1000.0 {
+                format!("{:.2}k", pf / 1000.0)
+            } else {
+                format!("{pf:.0}")
+            };
+            hud_badge(
+                pos2(rect.right() - 28.0, rect.top() + 17.0),
+                format!("PEAK {f_txt} Hz  {peak_db:.1} dB"),
+                MAGENTA,
+                MAGENTA.lerp_to_gamma(TEXT, 0.4),
+            );
+        }
+    }
+
+    let bands = [
+        ("LOW", &t.low, 20.0, 200.0, CYAN),
+        ("MID", &t.mid, 200.0, 4000.0, VIOLET),
+        ("HIGH", &t.high, 4000.0, 20_000.0, EMERALD),
+    ];
+    for (name, field, f0, f1, col) in bands {
+        let v = load(field).clamp(0.0, 1.0);
+        let top = rect.bottom() - v * rect.height() * 0.28;
+        let bar = Rect::from_min_max(pos2(x(f0) + 1.0, top), pos2(x(f1) - 1.0, rect.bottom()));
+        vgrad_rect(&painter, bar, col.gamma_multiply(0.14), col.gamma_multiply(0.02));
+        painter.line_segment(
+            [pos2(bar.left(), bar.top()), pos2(bar.right(), bar.top())],
+            Stroke::new(1.5_f32, col.gamma_multiply(0.65)),
+        );
+        painter.text(
+            pos2(bar.center().x, rect.bottom() - 4.0),
+            Align2::CENTER_BOTTOM,
+            format!("{name} {:.0}%", v * 100.0),
+            font.clone(),
+            col.lerp_to_gamma(TEXT, 0.4),
+        );
+    }
+
+    for (f, label) in [
+        (50.0, "50"),
+        (100.0, "100"),
+        (200.0, "200"),
+        (500.0, "500"),
+        (1000.0, "1k"),
+        (2000.0, "2k"),
+        (5000.0, "5k"),
+        (10_000.0, "10k"),
+    ] {
+        painter.text(
+            pos2(x(f) + 3.0, rect.top() + 3.0),
+            Align2::LEFT_TOP,
+            label,
+            mono.clone(),
+            DIM,
+        );
+    }
+    for db in [-40.0, -60.0, -80.0_f32] {
+        painter.text(
+            pos2(rect.left() + 4.0, sy(db) - 1.0),
+            Align2::LEFT_BOTTOM,
+            format!("{db:.0}"),
+            mono.clone(),
+            VIOLET.lerp_to_gamma(CYAN, 0.5).gamma_multiply(0.8),
+        );
+    }
+    for db in [-12.0, -6.0, 0.0, 6.0, 12.0_f32] {
         painter.text(
             pos2(rect.right() - 4.0, y(db) - 1.0),
             Align2::RIGHT_BOTTOM,
             format!("{db:+.0}"),
-            font.clone(),
-            ACCENT.gamma_multiply(0.7),
+            mono.clone(),
+            CYAN.gamma_multiply(0.75),
         );
     }
 
@@ -342,9 +822,13 @@ fn eq_display(
     } else {
         0.0
     };
-    // Same per-band dB crossfade the audio thread applies.
-    let applied = [0, 1, 2].map(|i| lerp(manual[i], ai[i], strength));
-    let curve = |g: [f32; 3]| -> Vec<egui::Pos2> {
+    let eq_bypassed = p.bypass.value() || p.bypass_eq.value();
+    let applied = if eq_bypassed {
+        [0.0; 3]
+    } else {
+        [0, 1, 2].map(|i| lerp(manual[i], ai[i], strength))
+    };
+    let curve = |g: [f32; 3]| -> Vec<Pos2> {
         (0..POINTS)
             .map(|i| {
                 let f = 20.0 * 1000f32.powf(i as f32 / (POINTS - 1) as f32);
@@ -357,21 +841,42 @@ fn eq_display(
     };
 
     let applied_pts = curve(applied);
-    let eq_fill = ACCENT.gamma_multiply(0.18);
-    painter.add(fill_between(&applied_pts, y(0.0), eq_fill, eq_fill, 1.0));
+    if !eq_bypassed {
+        painter.add(fill_between(
+            &applied_pts,
+            y(0.0),
+            CYAN.gamma_multiply(0.22),
+            CYAN.gamma_multiply(0.03),
+            rect.height() * 0.45,
+        ));
+    }
     if strength > 0.0 {
+        let ai_pts = curve(ai);
         painter.extend(egui::Shape::dashed_line(
-            &curve(ai),
-            Stroke::new(1.0_f32, AMBER),
+            &ai_pts,
+            Stroke::new(3.5_f32, AMBER.gamma_multiply(0.18)),
+            5.0,
+            4.0,
+        ));
+        painter.extend(egui::Shape::dashed_line(
+            &ai_pts,
+            Stroke::new(1.3_f32, AMBER),
             5.0,
             4.0,
         ));
     }
-    painter.add(egui::Shape::line(applied_pts, Stroke::new(2.0_f32, ACCENT)));
+    if eq_bypassed {
+        painter.add(egui::Shape::line(applied_pts, Stroke::new(1.5_f32, DIM)));
+    } else {
+        glow_line(&painter, &applied_pts, 1.8, CYAN, Color32::from_rgb(0xb8, 0xf8, 0xff));
+    }
 
-    // Draggable nodes, one per band, at the band's manual gain.
-    let nodes = [(&p.low_db, 60.0), (&p.mid_db, 900.0), (&p.high_db, 8_000.0)];
-    for (i, (param, f)) in nodes.into_iter().enumerate() {
+    let nodes = [
+        ("LOW", &p.low_db, 60.0),
+        ("MID", &p.mid_db, 900.0),
+        ("HIGH", &p.high_db, 8_000.0),
+    ];
+    for (i, (band_name, param, f)) in nodes.into_iter().enumerate() {
         let center = pos2(x(f), y(param.value().clamp(-DB_RANGE, DB_RANGE)));
         let resp = ui
             .interact(
@@ -396,31 +901,73 @@ fn eq_display(
             setter.end_set_parameter(param);
         }
         let active = resp.hovered() || resp.dragged();
+        if active {
+            painter.line_segment(
+                [center, pos2(center.x, y(0.0))],
+                Stroke::new(1.0_f32, CYAN.gamma_multiply(0.5)),
+            );
+        }
+        painter.circle_filled(center, if active { 11.0 } else { 8.0 }, CYAN.gamma_multiply(0.22));
         painter.circle(
             center,
             if active { 6.5 } else { 5.0 },
-            PANEL,
-            Stroke::new(2.0_f32, if active { TEXT } else { ACCENT }),
+            WELL,
+            Stroke::new(2.0_f32, if active { TEXT } else { CYAN }),
         );
+        painter.circle_filled(center, 2.0, if active { TEXT } else { CYAN });
+        if active {
+            let badge_pos = pos2(center.x, center.y - 14.0);
+            painter.text(
+                badge_pos,
+                Align2::CENTER_BOTTOM,
+                format!("{band_name} {:+.1} dB", param.value()),
+                mono.clone(),
+                TEXT,
+            );
+        }
     }
+
+    if let Some(hover) = canvas_resp.hover_pos() {
+        if rect.contains(hover) {
+            let cross_col = CYAN.gamma_multiply(0.28);
+            painter.line_segment([pos2(hover.x, rect.top()), pos2(hover.x, rect.bottom())], Stroke::new(1.0_f32, cross_col));
+            painter.line_segment([pos2(rect.left(), hover.y), pos2(rect.right(), hover.y)], Stroke::new(1.0_f32, cross_col));
+            let hf = inv_x(hover.x);
+            let spec_db_at = SPEC_CEIL_DB - ((hover.y - rect.top()) / rect.height()) * (SPEC_CEIL_DB - SPEC_FLOOR_DB);
+            let eq_at = eq_db(hf, applied[0], applied[1], applied[2]);
+            let f_label = if hf >= 1000.0 {
+                format!("{:.2} kHz", hf / 1000.0)
+            } else {
+                format!("{hf:.0} Hz")
+            };
+            hud_badge(
+                pos2(rect.right() - 28.0, rect.top() + 36.0),
+                format!("{f_label}   {spec_db_at:.1} dBFS   EQ {eq_at:+.1} dB"),
+                CYAN,
+                TEXT,
+            );
+        }
+    }
+
     let legend = painter.text(
-        pos2(rect.left() + 30.0, rect.top() + 16.0),
+        pos2(rect.left() + 28.0, rect.top() + 18.0),
         Align2::LEFT_TOP,
-        "APPLIED EQ",
+        if eq_bypassed { "○ EQ BYPASSED" } else { "● APPLIED EQ" },
         font.clone(),
-        ACCENT,
+        if eq_bypassed { DIM } else { CYAN },
     );
     painter.text(
-        pos2(legend.right() + 12.0, legend.top()),
+        pos2(legend.right() + 10.0, legend.top()),
         Align2::LEFT_TOP,
-        "AI SUGGESTION (DASHED)",
+        "┅ AI SUGGESTION",
         font,
         AMBER,
     );
+
     let delta = |f: f32| eq_db(f, ai[0], ai[1], ai[2]) - eq_db(f, manual[0], manual[1], manual[2]);
     ui.label(small(
         format!(
-            "AI - MANUAL  100 Hz {:+.1}   1 kHz {:+.1}   10 kHz {:+.1} dB    SPECTRUM dBFS (LEFT), EQ dB (RIGHT)",
+            "AI DELTA   100 Hz {:+.1}   1 kHz {:+.1}   10 kHz {:+.1} dB     SPECTRUM dBFS (L) · EQ dB (R)",
             delta(100.0),
             delta(1000.0),
             delta(10_000.0)
@@ -429,8 +976,7 @@ fn eq_display(
     ));
 }
 
-/// Copies the AI settings into manual and zeroes strength. The sound jumps from the current
-/// blend to the full suggestion, since AI strength is no longer mixed in.
+/// Copies the AI settings into manual and zeroes strength.
 fn apply_ai(p: &NeuralMasterParams, t: &Telemetry, setter: &ParamSetter<'_>) {
     let set = |param: &FloatParam, value: f32| {
         setter.begin_set_parameter(param);
@@ -443,40 +989,58 @@ fn apply_ai(p: &NeuralMasterParams, t: &Telemetry, setter: &ParamSetter<'_>) {
     set(&p.high_db, load(&t.ai_high));
     set(&p.glue, load(&t.ai_glue));
     set(&p.width, load(&t.ai_width));
-    set(&p.output_db, load(&t.ai_output));
+    set(&p.output_db, load(&t.ai_output) + load(&t.target_trim_db));
     set(&p.ai_strength, 0.0);
 }
 
-/// Meter colour at a level: green, blending to yellow from -12 dBFS and to red from -3 dBFS.
+/// Meter colour at a level: emerald -> yellow from -12 dBFS -> crimson from -3 dBFS.
 fn level_color(db: f32) -> Color32 {
     if db < -3.0 {
-        GREEN.lerp_to_gamma(YELLOW, ((db + 12.0) / 9.0).clamp(0.0, 1.0))
+        EMERALD.lerp_to_gamma(YELLOW, ((db + 12.0) / 9.0).clamp(0.0, 1.0))
     } else {
-        YELLOW.lerp_to_gamma(RED, ((db + 3.0) / 3.0).clamp(0.0, 1.0))
+        YELLOW.lerp_to_gamma(CRIMSON, ((db + 3.0) / 3.0).clamp(0.0, 1.0))
     }
 }
 
-/// Label, a 16 px bar drawn by `paint` (with room for a scale on its right) and a readout.
 fn meter_column(
     ui: &mut Ui,
     label: &str,
     value: String,
     value_color: Color32,
+    clip_lit: Option<bool>,
     paint: impl FnOnce(&egui::Painter, Rect),
 ) {
     ui.vertical(|ui| {
-        ui.set_width(36.0);
-        ui.label(small(label, DIM));
-        let (rect, _) = ui.allocate_exact_size(vec2(36.0, METER_H), Sense::hover());
-        let bar = Rect::from_min_size(rect.min, vec2(16.0, METER_H));
+        ui.set_width(42.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.label(RichText::new(label).size(9.5).strong().color(DIM));
+            if let Some(lit) = clip_lit {
+                let (led, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
+                let p = ui.painter();
+                if lit {
+                    p.circle_filled(led.center(), 4.5, CRIMSON.gamma_multiply(0.35));
+                    p.circle_filled(led.center(), 2.5, CRIMSON);
+                } else {
+                    p.circle_filled(led.center(), 2.0, EDGE);
+                }
+            }
+        });
+        let (rect, _) = ui.allocate_exact_size(vec2(42.0, METER_H), Sense::hover());
+        let bar = Rect::from_min_size(rect.min, vec2(18.0, METER_H));
         let painter = ui.painter_at(rect);
-        painter.rect_filled(bar.expand(1.0), 1.0_f32, BG);
+        painter.rect_filled(bar.expand(1.0), 2.0_f32, WELL);
+        painter.rect_stroke(bar.expand(1.0), 2.0_f32, Stroke::new(1.0_f32, EDGE), egui::StrokeKind::Inside);
         paint(&painter, bar);
         ui.label(RichText::new(value).monospace().size(10.0).color(value_color));
     });
 }
 
 fn scale_mark(painter: &egui::Painter, bar: Rect, y: f32, text: String) {
+    painter.line_segment(
+        [pos2(bar.left(), y), pos2(bar.right() + 2.0, y)],
+        Stroke::new(1.0_f32, BG.gamma_multiply(0.6)),
+    );
     painter.text(
         pos2(bar.right() + 4.0, y),
         Align2::LEFT_CENTER,
@@ -486,7 +1050,6 @@ fn scale_mark(painter: &egui::Painter, bar: Rect, y: f32, text: String) {
     );
 }
 
-/// Vertical colour-graded strip from `from_db` up to `to_db` on the 60 dB scale.
 fn level_strip(bar: Rect, y: impl Fn(f32) -> f32, to_db: f32, alpha: f32) -> egui::Shape {
     let mut mesh = egui::Mesh::default();
     let stops = [-60.0, -12.0, -7.5, -3.0, -1.5, 0.0_f32];
@@ -496,31 +1059,38 @@ fn level_strip(bar: Rect, y: impl Fn(f32) -> f32, to_db: f32, alpha: f32) -> egu
         mesh.colored_vertex(pos2(bar.left(), y(db)), color);
         mesh.colored_vertex(pos2(bar.right(), y(db)), color);
     }
-    for i in 0..(mesh.vertices.len() as u32 / 2).saturating_sub(1) {
-        let a = 2 * i;
-        mesh.add_triangle(a, a + 1, a + 2);
-        mesh.add_triangle(a + 1, a + 3, a + 2);
-    }
-    egui::Shape::mesh(mesh)
+    strip_mesh(mesh)
 }
 
-/// Peak level on a 60 dB scale: a continuous colour-graded bar over a faint copy of the full
-/// scale, and a peak-hold marker whose value is the readout.
 fn level_meter(ui: &mut Ui, label: &str, db: f32, hold: f32) {
     let value = if hold > meters::FLOOR_DB {
         format!("{hold:.1}")
     } else {
         "--".to_string()
     };
-    let value_color = if hold > -0.5 { RED } else { TEXT };
-    meter_column(ui, label, value, value_color, |painter, bar| {
+    let clip = hold > -0.3;
+    let value_color = if hold > -0.5 { CRIMSON } else { TEXT };
+    meter_column(ui, label, value, value_color, Some(clip), |painter, bar| {
         let y = |db: f32| bar.bottom() - bar.height() * ((db + 60.0) / 60.0).clamp(0.0, 1.0);
         painter.add(level_strip(bar, y, 0.0, 0.12));
         painter.add(level_strip(bar, y, db, 1.0));
-        if hold > meters::FLOOR_DB {
+        if db > meters::FLOOR_DB + 0.5 {
+            let cap_y = y(db);
             painter.line_segment(
-                [pos2(bar.left(), y(hold)), pos2(bar.right(), y(hold))],
-                Stroke::new(2.0_f32, level_color(hold)),
+                [pos2(bar.left(), cap_y), pos2(bar.right(), cap_y)],
+                Stroke::new(2.0_f32, TEXT.gamma_multiply(0.7)),
+            );
+        }
+        if hold > meters::FLOOR_DB {
+            let hy = y(hold);
+            let hc = level_color(hold);
+            painter.line_segment(
+                [pos2(bar.left() - 1.0, hy), pos2(bar.right() + 1.0, hy)],
+                Stroke::new(4.0_f32, hc.gamma_multiply(0.35)),
+            );
+            painter.line_segment(
+                [pos2(bar.left(), hy), pos2(bar.right(), hy)],
+                Stroke::new(2.0_f32, hc),
             );
         }
         for mark in [-6.0, -12.0, -24.0, -36.0, -48.0_f32] {
@@ -529,43 +1099,57 @@ fn level_meter(ui: &mut Ui, label: &str, db: f32, hold: f32) {
     });
 }
 
-/// Limiter gain reduction, 0..12 dB from the top.
 fn gr_meter(ui: &mut Ui, gr_db: f32) {
-    meter_column(ui, "GR", format!("{gr_db:.1}"), TEXT, |painter, bar| {
-        let y = |d: f32| bar.top() + bar.height() * (d / 12.0).clamp(0.0, 1.0);
-        painter.rect_filled(bar, 0.0_f32, AMBER.gamma_multiply(0.10));
-        let lit = Rect::from_x_y_ranges(bar.x_range(), bar.top()..=y(-gr_db));
-        painter.rect_filled(lit, 0.0_f32, AMBER);
-        for mark in [3.0, 6.0, 9.0_f32] {
-            scale_mark(painter, bar, y(mark), format!("{mark:.0}"));
-        }
-    });
+    meter_column(
+        ui,
+        "GR",
+        format!("{gr_db:.1}"),
+        if gr_db < -0.5 { AMBER } else { TEXT },
+        None,
+        |painter, bar| {
+            let y = |d: f32| bar.top() + bar.height() * (d / 12.0).clamp(0.0, 1.0);
+            painter.rect_filled(bar, 0.0_f32, AMBER.gamma_multiply(0.09));
+            let bottom = y(-gr_db);
+            if bottom > bar.top() + 0.5 {
+                let lit = Rect::from_x_y_ranges(bar.x_range(), bar.top()..=bottom);
+                vgrad_rect(painter, lit, AMBER, CRIMSON);
+                painter.line_segment(
+                    [pos2(bar.left(), bottom), pos2(bar.right(), bottom)],
+                    Stroke::new(2.0_f32, TEXT.gamma_multiply(0.75)),
+                );
+            }
+            for mark in [3.0, 6.0, 9.0_f32] {
+                scale_mark(painter, bar, y(mark), format!("{mark:.0}"));
+            }
+        },
+    );
 }
 
-/// Short-term loudness of the dry input and of the processed signal, newest on the right.
 fn history_graph(ui: &mut Ui, p: &NeuralMasterParams, t: &Telemetry) {
     const TOP_LUFS: f32 = -6.0;
     const BOTTOM_LUFS: f32 = -36.0;
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), HIST_H), Sense::hover());
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 2.0_f32, BG);
+    painter.rect_filled(rect, 3.0_f32, WELL);
+    painter.rect_stroke(rect, 3.0_f32, Stroke::new(1.0_f32, EDGE), egui::StrokeKind::Inside);
+
     let y = |lufs: f32| {
         let frac = (TOP_LUFS - lufs.clamp(BOTTOM_LUFS, TOP_LUFS)) / (TOP_LUFS - BOTTOM_LUFS);
         rect.top() + frac * rect.height()
     };
     let x = |i: usize| rect.left() + i as f32 / (HIST_LEN - 1) as f32 * rect.width();
-    let font = FontId::proportional(10.0);
+    let mono = FontId::monospace(9.0);
     for lufs in [-12.0, -18.0, -24.0, -30.0_f32] {
         painter.line_segment(
             [pos2(rect.left(), y(lufs)), pos2(rect.right(), y(lufs))],
-            Stroke::new(1.0_f32, EDGE),
+            Stroke::new(1.0_f32, EDGE.gamma_multiply(0.6)),
         );
         if lufs % 12.0 == 0.0 {
             painter.text(
-                pos2(rect.left() + 3.0, y(lufs) - 1.0),
+                pos2(rect.left() + 4.0, y(lufs) - 1.0),
                 Align2::LEFT_BOTTOM,
                 format!("{lufs:.0}"),
-                font.clone(),
+                mono.clone(),
                 DIM,
             );
         }
@@ -573,34 +1157,47 @@ fn history_graph(ui: &mut Ui, p: &NeuralMasterParams, t: &Telemetry) {
     let target = y(p.target_lufs.value());
     painter.extend(egui::Shape::dashed_line(
         &[pos2(rect.left(), target), pos2(rect.right(), target)],
-        Stroke::new(1.0_f32, AMBER),
+        Stroke::new(3.0_f32, AMBER.gamma_multiply(0.2)),
+        5.0,
+        4.0,
+    ));
+    painter.extend(egui::Shape::dashed_line(
+        &[pos2(rect.left(), target), pos2(rect.right(), target)],
+        Stroke::new(1.2_f32, AMBER),
         5.0,
         4.0,
     ));
     let (dry, wet) = t.hist_read();
-    for (series, color) in [(dry, DIM), (wet, ACCENT)] {
-        // Silence and the not-yet-recorded start break the line instead of hugging the floor.
-        let mut run: Vec<egui::Pos2> = Vec::new();
+    for (series, color, glow_it) in [(dry, DIM, false), (wet, CYAN, true)] {
+        let mut run: Vec<Pos2> = Vec::new();
         for (i, v) in series.into_iter().chain([-70.0]).enumerate() {
             if v > -60.0 {
                 run.push(pos2(x(i), y(v)));
             } else {
                 if run.len() > 1 {
-                    painter.add(egui::Shape::line(
-                        std::mem::take(&mut run),
-                        Stroke::new(1.5_f32, color),
-                    ));
+                    if glow_it {
+                        painter.add(fill_between(
+                            &run,
+                            rect.bottom(),
+                            CYAN.gamma_multiply(0.22),
+                            CYAN.gamma_multiply(0.02),
+                            rect.height(),
+                        ));
+                        glow_line(&painter, &run, 1.5, CYAN, Color32::from_rgb(0xa8, 0xf8, 0xff));
+                    } else {
+                        painter.add(egui::Shape::line(
+                            std::mem::take(&mut run),
+                            Stroke::new(1.2_f32, color),
+                        ));
+                    }
                 }
                 run.clear();
             }
         }
     }
     let mut right = rect.right() - 6.0;
-    for (text, color) in [
-        ("TARGET", AMBER),
-        ("OUT, BEFORE MATCH", ACCENT),
-        ("IN", DIM),
-    ] {
+    let font = FontId::proportional(9.5);
+    for (text, color) in [("TARGET", AMBER), ("OUT (PRE-MATCH)", CYAN), ("IN", DIM)] {
         let label = painter.text(
             pos2(right, rect.top() + 3.0),
             Align2::RIGHT_TOP,
@@ -612,34 +1209,62 @@ fn history_graph(ui: &mut Ui, p: &NeuralMasterParams, t: &Telemetry) {
     }
 }
 
+/// Recessed OLED metric readout tile in the I/O rail.
+fn oled_metric(ui: &mut Ui, label: &str, value: String, color: Color32, alert: Option<Color32>) {
+    let w = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(vec2(w, 32.0), Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, 3.0_f32, WELL);
+    let border = alert.unwrap_or(EDGE);
+    p.rect_stroke(rect, 3.0_f32, Stroke::new(1.0_f32, border), egui::StrokeKind::Inside);
+    p.text(
+        pos2(rect.left() + 6.0, rect.top() + 3.0),
+        Align2::LEFT_TOP,
+        label,
+        FontId::proportional(8.5),
+        alert.unwrap_or(DIM),
+    );
+    p.text(
+        pos2(rect.left() + 6.0, rect.bottom() - 3.0),
+        Align2::LEFT_BOTTOM,
+        value,
+        FontId::monospace(12.0),
+        color,
+    );
+}
+
 fn rail(ui: &mut Ui, p: &NeuralMasterParams, t: &Telemetry, m: &Meters) {
     let tp_db = amp_db(load(&t.true_peak));
     let over = tp_db > p.ceiling_db.value() + 0.1;
 
-    panel(ui, "I/O", |ui| {
-        ui.set_width(RAIL_W - 22.0);
+    panel(ui, "I/O METERING", Some(EMERALD), |ui| {
+        ui.set_width(RAIL_W - 20.0);
         ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 5.0;
             level_meter(ui, "IN", m.level[0], m.hold[0]);
             level_meter(ui, "OUT", m.level[1], m.hold[1]);
             gr_meter(ui, m.gr);
         });
-        ui.add_space(6.0);
-        metric(
+        ui.add_space(5.0);
+        ui.spacing_mut().item_spacing.y = 4.0;
+        oled_metric(
             ui,
-            "LOUDNESS",
-            format!("{:.1} LUFS*", load(&t.loudness)),
+            "LOUDNESS*",
+            format!("{:.1} LUFS", load(&t.loudness)),
             TEXT,
+            None,
         );
         let unreachable = load(&t.target_unreachable) > 0.5;
-        metric(
+        oled_metric(
             ui,
             &if unreachable {
-                "TARGET: OUT OF REACH".to_string()
+                "TARGET · OUT OF REACH".to_string()
             } else {
-                format!("TARGET  LEVEL {:+.1} dB", load(&t.target_trim_db))
+                format!("TARGET · TRIM {:+.1} dB", load(&t.target_trim_db))
             },
             format!("{:.1} LUFS*", p.target_lufs.unmodulated_plain_value()),
-            if unreachable { AMBER } else { ACCENT },
+            if unreachable { AMBER } else { CYAN },
+            if unreachable { Some(AMBER.gamma_multiply(0.75)) } else { None },
         );
         let lufs = |v: f32| {
             if v > -60.0 {
@@ -648,98 +1273,148 @@ fn rail(ui: &mut Ui, p: &NeuralMasterParams, t: &Telemetry, m: &Meters) {
                 "--".to_string()
             }
         };
-        metric(
+        oled_metric(
             ui,
-            "SHORT-TERM IN / OUT\u{2020}",
+            "SHORT-TERM IN / OUT†",
             format!("{} / {}", lufs(load(&t.st_in)), lufs(load(&t.st_out))),
             TEXT,
+            None,
         );
         let (trim_dry, trim_wet) = (load(&t.trim_dry_db), load(&t.trim_wet_db));
-        let (matched, matched_color) = if !p.gain_match.value() {
-            ("OFF".to_string(), DIM)
+        let (matched, matched_color, matched_alert) = if !p.gain_match.value() {
+            ("OFF".to_string(), DIM, None)
         } else if trim_wet < -0.05 {
-            (format!("PROC {trim_wet:.1} dB"), ACCENT)
+            (format!("PROC {trim_wet:.1} dB"), CYAN, Some(CYAN.gamma_multiply(0.5)))
         } else if trim_dry < -0.05 {
-            (format!("BYPASS {trim_dry:.1} dB"), ACCENT)
+            (format!("BYP {trim_dry:.1} dB"), CYAN, Some(CYAN.gamma_multiply(0.5)))
         } else {
-            ("0.0 dB".to_string(), ACCENT)
+            ("0.0 dB".to_string(), CYAN, Some(CYAN.gamma_multiply(0.5)))
         };
-        metric(ui, "GAIN MATCH", matched, matched_color);
-        metric(
+        oled_metric(ui, "GAIN MATCH", matched, matched_color, matched_alert);
+        oled_metric(
             ui,
-            "TRUE PEAK**",
+            if over { "TRUE PEAK** · OVER" } else { "TRUE PEAK**" },
             format!("{tp_db:.1} dBTP"),
-            if over { RED } else { TEXT },
+            if over { CRIMSON } else { TEXT },
+            if over { Some(CRIMSON) } else { None },
         );
-        metric(ui, "CREST", format!("{:.1} dB", load(&t.crest)), TEXT);
+        oled_metric(
+            ui,
+            "CREST FACTOR",
+            format!("{:.1} dB", load(&t.crest)),
+            TEXT,
+            None,
+        );
     });
 }
 
-/// Goniometer of the output with its phase-correlation bar, the same height as the analyzer.
+/// Flux-style luminous goniometer & phase correlation display.
 fn vectorscope_display(ui: &mut Ui, scope: &Vectorscope) {
     let (rect, _) = ui.allocate_exact_size(vec2(ANALYZER_H, ANALYZER_H), Sense::hover());
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 2.0_f32, BG);
-    painter.rect_stroke(rect, 2.0_f32, Stroke::new(1.0_f32, EDGE), egui::StrokeKind::Inside);
-    let font = FontId::monospace(9.0);
+    vgrad_rect(&painter, rect, Color32::from_rgb(0x07, 0x0a, 0x10), WELL);
+    painter.rect_stroke(rect, 3.0_f32, Stroke::new(1.0_f32, EDGE), egui::StrokeKind::Inside);
+    let font = FontId::monospace(8.5);
 
-    // Upper half-disc plus the lower half for out-of-phase content: centre above the bar.
     let bar_h = 30.0;
     let plot = Rect::from_min_max(rect.min, pos2(rect.right(), rect.bottom() - bar_h));
-    let radius = plot.width().min(plot.height()) * 0.5 - 16.0;
+    let radius = plot.width().min(plot.height()) * 0.5 - 15.0;
     let c = plot.center();
     let at = |x: f32, y: f32| pos2(c.x + x * radius, c.y - y * radius);
-    let grid = Stroke::new(1.0_f32, EDGE);
-    painter.circle_stroke(c, radius, grid);
+
+    painter.circle_filled(c, radius, EMERALD.gamma_multiply(0.025));
+    let grid = Stroke::new(1.0_f32, EDGE.gamma_multiply(0.8));
+    painter.circle_stroke(c, radius, Stroke::new(1.0_f32, SPECULAR.gamma_multiply(0.65)));
     painter.circle_stroke(c, radius * 0.5, grid);
-    let d = std::f32::consts::FRAC_1_SQRT_2;
-    for (x, y) in [(0.0, 1.0), (1.0, 0.0), (d, d), (-d, d)] {
+
+    for k in 0..24 {
+        let a = k as f32 * TAU / 24.0;
+        let len = if k % 3 == 0 { 4.5 } else { 2.5 };
+        let p0 = pos2(c.x + (radius - len) * a.cos(), c.y + (radius - len) * a.sin());
+        let p1 = pos2(c.x + radius * a.cos(), c.y + radius * a.sin());
+        painter.line_segment([p0, p1], Stroke::new(1.0_f32, SPECULAR.gamma_multiply(0.6)));
+    }
+    for (x, y) in [(0.0, 1.0), (1.0, 0.0), (FRAC_1_SQRT_2, FRAC_1_SQRT_2), (-FRAC_1_SQRT_2, FRAC_1_SQRT_2)] {
         painter.line_segment([at(-x, -y), at(x, y)], grid);
     }
-    for (x, y, label) in [(0.0, 1.0, "M"), (-d, d, "L"), (d, d, "R"), (-1.0, 0.0, "+S"), (1.0, 0.0, "-S")] {
-        painter.text(at(x * 1.08, y * 1.08), Align2::CENTER_CENTER, label, font.clone(), DIM);
+    for (x, y, label) in [
+        (0.0, 1.0, "M"),
+        (-FRAC_1_SQRT_2, FRAC_1_SQRT_2, "L"),
+        (FRAC_1_SQRT_2, FRAC_1_SQRT_2, "R"),
+        (-1.0, 0.0, "+S"),
+        (1.0, 0.0, "-S"),
+    ] {
+        painter.text(
+            at(x * 1.10, y * 1.10),
+            Align2::CENTER_CENTER,
+            label,
+            font.clone(),
+            EMERALD.lerp_to_gamma(DIM, 0.55),
+        );
     }
 
-    // Dots with a soft halo, fading with age: the 43 ms window overlaps from frame to frame, so
-    // the trace glows out instead of blinking. shortcut: no persistence texture; add one if a
-    // longer afterglow is wanted.
     let mut mesh = egui::Mesh::default();
     let n = scope.l.len();
+    let tail_start = n.saturating_sub(256);
+    let mut filament: Vec<Pos2> = Vec::with_capacity(256);
     for (i, (&l, &r)) in scope.l.iter().zip(&scope.r).enumerate() {
         let (x, y) = vectorscope::point(l, r);
         let p = at((x * scope.gain).clamp(-1.0, 1.0), (y * scope.gain).clamp(-1.0, 1.0));
         let age = i as f32 / n as f32;
-        let alpha = 0.04 + 0.7 * age * age;
-        mesh.add_colored_rect(Rect::from_center_size(p, vec2(4.0, 4.0)), GREEN.gamma_multiply(alpha * 0.2));
-        mesh.add_colored_rect(Rect::from_center_size(p, vec2(1.5, 1.5)), GREEN.gamma_multiply(alpha));
+        let alpha = 0.04 + 0.80 * age * age;
+        let col = if age < 0.55 {
+            Color32::from_rgb(0x28, 0x78, 0xff).lerp_to_gamma(EMERALD, age / 0.55)
+        } else {
+            EMERALD.lerp_to_gamma(Color32::from_rgb(0xc8, 0xff, 0xea), (age - 0.55) / 0.45)
+        };
+        mesh.add_colored_rect(Rect::from_center_size(p, vec2(4.5, 4.5)), col.gamma_multiply(alpha * 0.18));
+        mesh.add_colored_rect(Rect::from_center_size(p, vec2(1.6, 1.6)), col.gamma_multiply(alpha));
+        if i >= tail_start {
+            filament.push(p);
+        }
     }
     painter.add(egui::Shape::mesh(mesh));
+    if filament.len() > 1 {
+        painter.add(egui::Shape::line(
+            filament,
+            Stroke::new(1.0_f32, EMERALD.gamma_multiply(0.20)),
+        ));
+    }
+
     painter.text(
-        pos2(rect.left() + 5.0, rect.top() + 4.0),
+        pos2(rect.left() + 6.0, rect.top() + 4.0),
         Align2::LEFT_TOP,
-        "VECTORSCOPE",
-        FontId::proportional(10.0),
+        "GONIOMETER",
+        FontId::proportional(9.5),
         DIM,
     );
     painter.text(
-        pos2(rect.right() - 5.0, rect.top() + 4.0),
+        pos2(rect.right() - 6.0, rect.top() + 4.0),
         Align2::RIGHT_TOP,
         format!("AGC {:+.0} dB", 20.0 * scope.gain.log10()),
         font.clone(),
-        DIM,
+        CYAN.lerp_to_gamma(DIM, 0.4),
     );
 
-    // Correlation: -1 (out of phase) .. +1 (mono).
     let corr = scope.correlation.clamp(-1.0, 1.0);
     let track = Rect::from_min_max(
         pos2(rect.left() + 22.0, rect.bottom() - 24.0),
-        pos2(rect.right() - 22.0, rect.bottom() - 18.0),
+        pos2(rect.right() - 22.0, rect.bottom() - 17.0),
     );
-    painter.rect_filled(track, 1.0_f32, PANEL);
+    painter.rect_filled(track, 2.0_f32, BG);
+    painter.rect_stroke(track, 2.0_f32, Stroke::new(1.0_f32, EDGE), egui::StrokeKind::Inside);
     let cx = track.center().x;
     let x = cx + corr * track.width() * 0.5;
-    let color = if corr < 0.0 { RED } else if corr < 0.3 { YELLOW } else { GREEN };
-    painter.rect_filled(Rect::from_x_y_ranges(cx.min(x)..=cx.max(x), track.y_range()), 0.0_f32, color);
+    let color = if corr < 0.0 {
+        CRIMSON
+    } else if corr < 0.3 {
+        YELLOW
+    } else {
+        EMERALD
+    };
+    let bar_rect = Rect::from_x_y_ranges(cx.min(x)..=cx.max(x), (track.top() + 1.0)..=(track.bottom() - 1.0));
+    painter.rect_filled(bar_rect, 1.0_f32, color);
+    painter.line_segment([pos2(x, track.top() - 1.0), pos2(x, track.bottom() + 1.0)], Stroke::new(2.0_f32, TEXT));
     painter.line_segment([pos2(cx, track.top() - 2.0), pos2(cx, track.bottom() + 2.0)], Stroke::new(1.0_f32, DIM));
     painter.text(pos2(track.left() - 4.0, track.center().y), Align2::RIGHT_CENTER, "-1", font.clone(), DIM);
     painter.text(pos2(track.right() + 4.0, track.center().y), Align2::LEFT_CENTER, "+1", font.clone(), DIM);
@@ -752,6 +1427,85 @@ fn vectorscope_display(ui: &mut Ui, scope: &Vectorscope) {
     );
 }
 
+/// Interactive signal flow node in the header; clicking toggles that module's bypass.
+fn flow_node(
+    ui: &mut Ui,
+    label: &str,
+    accent: Color32,
+    global_bypass: bool,
+    bypass_param: Option<&BoolParam>,
+    setter: &ParamSetter<'_>,
+) {
+    let mod_bypassed = bypass_param.is_some_and(|b| b.value());
+    let active = !global_bypass && !mod_bypassed;
+    let sense = if bypass_param.is_some() { Sense::click() } else { Sense::hover() };
+    let font = FontId::monospace(9.5);
+    let galley = ui.painter().layout_no_wrap(label.to_string(), font, TEXT);
+    let (rect, resp) = ui.allocate_exact_size(vec2(galley.size().x + 12.0, 18.0), sense);
+    let p = ui.painter();
+    let fill = if active {
+        accent.gamma_multiply(if resp.hovered() { 0.25 } else { 0.14 })
+    } else {
+        WELL
+    };
+    let border = if active {
+        accent.gamma_multiply(0.8)
+    } else {
+        EDGE
+    };
+    p.rect_filled(rect, 3.0_f32, fill);
+    p.rect_stroke(rect, 3.0_f32, Stroke::new(1.0_f32, border), egui::StrokeKind::Inside);
+    p.galley(
+        pos2(rect.center().x - galley.size().x * 0.5, rect.center().y - galley.size().y * 0.5),
+        galley,
+        if active { TEXT } else { DIM },
+    );
+    if let (Some(param), true) = (bypass_param, resp.clicked()) {
+        setter.begin_set_parameter(param);
+        setter.set_parameter(param, !param.value());
+        setter.end_set_parameter(param);
+    }
+}
+
+/// Compact AI telemetry badge with a tiny centered magnitude bar.
+fn ai_chip(ui: &mut Ui, width: f32, label: &str, value: String, norm: f32, active: bool) {
+    let (rect, _) = ui.allocate_exact_size(vec2(width.max(40.0), 26.0), Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, 2.5_f32, WELL);
+    p.rect_stroke(
+        rect,
+        2.5_f32,
+        Stroke::new(1.0_f32, if active { AMBER.gamma_multiply(0.35) } else { EDGE }),
+        egui::StrokeKind::Inside,
+    );
+    p.text(
+        pos2(rect.left() + 5.0, rect.top() + 3.0),
+        Align2::LEFT_TOP,
+        label,
+        FontId::proportional(8.5),
+        DIM,
+    );
+    p.text(
+        pos2(rect.right() - 5.0, rect.top() + 3.0),
+        Align2::RIGHT_TOP,
+        value,
+        FontId::monospace(9.5),
+        if active { AMBER } else { DIM },
+    );
+    let bar = Rect::from_min_max(
+        pos2(rect.left() + 5.0, rect.bottom() - 5.0),
+        pos2(rect.right() - 5.0, rect.bottom() - 3.0),
+    );
+    p.rect_filled(bar, 1.0_f32, EDGE);
+    let cx = bar.center().x;
+    let x = cx + norm.clamp(-1.0, 1.0) * bar.width() * 0.5;
+    p.rect_filled(
+        Rect::from_x_y_ranges(cx.min(x)..=cx.max(x), bar.y_range()),
+        1.0_f32,
+        if active { AMBER } else { DIM },
+    );
+}
+
 fn draw(
     ui: &mut Ui,
     p: &NeuralMasterParams,
@@ -761,24 +1515,45 @@ fn draw(
     scope: &Vectorscope,
     meters: &Meters,
 ) {
+    let global_byp = p.bypass.value();
+    let ai_on = p.ai_assist.value();
+
     ui.horizontal(|ui| {
-        ui.label(RichText::new("NEURAL MASTER").size(18.0).strong());
-        ui.label(small("EQ  >  DYNAMICS  >  IMAGER  >  MAXIMIZER", DIM));
+        let (badge, _) = ui.allocate_exact_size(vec2(10.0, 20.0), Sense::hover());
+        let bp = ui.painter();
+        let bc = if global_byp { CRIMSON } else { CYAN };
+        bp.circle_filled(badge.center(), 6.0, bc.gamma_multiply(0.28));
+        bp.circle_filled(badge.center(), 3.2, bc);
+
+        ui.label(RichText::new("NEURAL MASTER").size(16.0).strong().color(TEXT));
+        ui.add_space(4.0);
+        ui.spacing_mut().item_spacing.x = 3.0;
+        flow_node(ui, "EQ", CYAN, global_byp, Some(&p.bypass_eq), setter);
+        ui.label(small("›", DIM));
+        flow_node(ui, "DYN", VIOLET, global_byp, Some(&p.bypass_dyn), setter);
+        ui.label(small("›", DIM));
+        flow_node(ui, "IMG", EMERALD, global_byp, Some(&p.bypass_img), setter);
+        ui.label(small("›", DIM));
+        flow_node(ui, "MAX", AMBER, global_byp, Some(&p.bypass_max), setter);
+        ui.label(small("›", DIM));
+        flow_node(ui, "TP LIM", MAGENTA, global_byp, None, setter);
+
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            pill(ui, "BYPASS", &p.bypass, setter);
-            pill(ui, "ASSISTANT", &p.ai_assist, setter);
-            pill(ui, "GAIN MATCH", &p.gain_match, setter);
-            ui.label(small("ON-DEVICE MLP 11-24-24-7 / NO CLOUD", DIM));
+            ui.spacing_mut().item_spacing.x = 5.0;
+            param_pill(ui, "BYPASS", &p.bypass, CRIMSON, setter);
+            param_pill(ui, "ASSISTANT", &p.ai_assist, AMBER, setter);
+            param_pill(ui, "GAIN MATCH", &p.gain_match, CYAN, setter);
+            ui.label(small("MLP 11-24-24-7", DIM));
         });
     });
-    ui.add_space(6.0);
+    ui.add_space(5.0);
 
     ui.horizontal_top(|ui| {
-        let main_w = ui.available_width() - RAIL_W - ui.spacing().item_spacing.x;
+        let main_w = (ui.available_width() - RAIL_W - ui.spacing().item_spacing.x).max(240.0);
         ui.vertical(|ui| {
             ui.set_width(main_w);
             ui.horizontal_top(|ui| {
-                let eq_w = ui.available_width() - ANALYZER_H - ui.spacing().item_spacing.x;
+                let eq_w = (ui.available_width() - ANALYZER_H - ui.spacing().item_spacing.x).max(120.0);
                 ui.vertical(|ui| {
                     ui.set_width(eq_w);
                     eq_display(ui, p, t, setter, spec);
@@ -787,132 +1562,165 @@ fn draw(
             });
             ui.add_space(2.0);
 
-            panel(ui, "MASTER ASSISTANT (REFRESHED EVERY 200 ms)", |ui| {
+            panel(ui, "MASTER ASSISTANT · 200 ms INFERENCE", Some(if ai_on { AMBER } else { DIM }), |ui| {
                 ui.horizontal(|ui| {
                     ui.label(small("STRENGTH", DIM));
-                    ui.add(
-                        widgets::ParamSlider::for_param(&p.ai_strength, setter).with_width(100.0),
-                    );
-                    ui.add_space(12.0);
+                    neon_slider(ui, "ai-strength", &p.ai_strength, CYAN, 94.0, setter);
+                    ui.add_space(8.0);
                     ui.label(small("TARGET", DIM));
-                    ui.add(
-                        widgets::ParamSlider::for_param(&p.target_lufs, setter).with_width(100.0),
-                    );
-                    ui.add_space(12.0);
-                    if ui
-                        .add_enabled(p.ai_assist.value(), egui::Button::new("APPLY AI"))
-                        .clicked()
-                    {
+                    neon_slider(ui, "target-lufs", &p.target_lufs, AMBER, 94.0, setter);
+                    ui.add_space(8.0);
+                    if neon_button(ui, "APPLY AI", ai_on, CYAN, 19.0).clicked() {
                         apply_ai(p, t, setter);
                     }
-                    ui.add_space(12.0);
-                    pill(ui, "HOLD", &p.ai_hold, setter);
+                    ui.add_space(6.0);
+                    param_pill(ui, "HOLD", &p.ai_hold, EMERALD, setter);
                     let progress = load(&t.learn_progress);
-                    let status = if progress < 0.0 {
-                        "FOLLOWING".to_string()
+                    let (status, status_col) = if progress < 0.0 {
+                        ("FOLLOWING".to_string(), DIM)
                     } else if progress < 1.0 {
-                        format!("LEARNING {:.0}%", progress * 100.0)
+                        (format!("LEARN {:.0}%", progress * 100.0), EMERALD)
                     } else {
-                        "HELD".to_string()
+                        ("HELD".to_string(), EMERALD)
                     };
-                    ui.label(small(status, DIM)).on_hover_text(
-                        "HOLD listens to 10 s of non-silent audio, sets the suggestion once and keeps it. \
-                         Off: the suggestion follows the music every 200 ms.",
-                    );
+                    ui.label(RichText::new(status).monospace().size(10.0).color(status_col))
+                        .on_hover_text("HOLD listens to 10 s of non-silent audio, sets the suggestion once and keeps it. Off: follows the music every 200 ms.");
                 });
-                ui.label(
-                    RichText::new(format!(
-                        "IN {}   LOW {}   MID {}   HIGH {}   GLUE {:.0}%   WIDTH {:.2}x   OUT {}",
-                        db_string(load(&t.ai_input)),
-                        db_string(load(&t.ai_low)),
-                        db_string(load(&t.ai_mid)),
-                        db_string(load(&t.ai_high)),
-                        load(&t.ai_glue) * 100.0,
+                ui.add_space(3.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    let chip_w = (ui.available_width() - 6.0 * 4.0) / 7.0;
+                    let (ain, al, am, ah, ag, aw, aout) = (
+                        load(&t.ai_input),
+                        load(&t.ai_low),
+                        load(&t.ai_mid),
+                        load(&t.ai_high),
+                        load(&t.ai_glue),
                         load(&t.ai_width),
-                        db_string(load(&t.ai_output)),
-                    ))
-                    .monospace()
-                    .size(11.0)
-                    .color(if p.ai_assist.value() { AMBER } else { DIM }),
-                );
+                        load(&t.ai_output),
+                    );
+                    ai_chip(ui, chip_w, "IN", db_string(ain), ain / 12.0, ai_on);
+                    ai_chip(ui, chip_w, "LOW", db_string(al), al / 12.0, ai_on);
+                    ai_chip(ui, chip_w, "MID", db_string(am), am / 12.0, ai_on);
+                    ai_chip(ui, chip_w, "HIGH", db_string(ah), ah / 12.0, ai_on);
+                    ai_chip(ui, chip_w, "GLUE", format!("{:.0}%", ag * 100.0), ag, ai_on);
+                    ai_chip(ui, chip_w, "WIDTH", format!("{aw:.2}x"), aw - 1.0, ai_on);
+                    ai_chip(ui, chip_w, "OUT", db_string(aout), aout / 12.0, ai_on);
+                });
             });
             ui.add_space(2.0);
 
+            let ai_opt = |v: f32| ai_on.then_some(v);
             ui.columns(4, |cols| {
                 module(
                     &mut cols[0],
                     "EQUALIZER",
-                    "Three bands split at 200 Hz and 4 kHz. Drag the nodes on the curve or use the sliders.",
+                    "Three bands split at 200 Hz and 4 kHz. Drag curve nodes or turn knobs.",
+                    CYAN,
                     &p.bypass_eq,
                     setter,
                     |ui| {
-                    ui.set_min_height(MODULE_H);
-                    slider(ui, "LOW", &p.low_db, setter);
-                    slider(ui, "MID", &p.mid_db, setter);
-                    slider(ui, "HIGH", &p.high_db, setter);
+                        ui.set_min_height(MODULE_H);
+                        let byp = p.bypass_eq.value();
+                        ui.add_space(8.0);
+                        ui.columns(3, |kcols| {
+                            kcols[0].vertical_centered(|ui| {
+                                rotary_knob(ui, "k-low", "LOW", &p.low_db, ai_opt(load(&t.ai_low)), CYAN, true, 0.0, 44.0, byp, setter);
+                            });
+                            kcols[1].vertical_centered(|ui| {
+                                rotary_knob(ui, "k-mid", "MID", &p.mid_db, ai_opt(load(&t.ai_mid)), CYAN, true, 0.0, 44.0, byp, setter);
+                            });
+                            kcols[2].vertical_centered(|ui| {
+                                rotary_knob(ui, "k-high", "HIGH", &p.high_db, ai_opt(load(&t.ai_high)), CYAN, true, 0.0, 44.0, byp, setter);
+                            });
+                        });
                     },
                 );
                 module(
                     &mut cols[1],
                     "DYNAMICS",
-                    "Input gain into the glue compressor.",
+                    "Input drive into the RMS glue compressor.",
+                    VIOLET,
                     &p.bypass_dyn,
                     setter,
                     |ui| {
-                    ui.set_min_height(MODULE_H);
-                    slider(ui, "INPUT", &p.input_db, setter);
-                    slider(ui, "GLUE", &p.glue, setter);
+                        ui.set_min_height(MODULE_H);
+                        let byp = p.bypass_dyn.value();
+                        ui.add_space(6.0);
+                        ui.columns(2, |kcols| {
+                            kcols[0].vertical_centered(|ui| {
+                                rotary_knob(ui, "k-in", "INPUT", &p.input_db, ai_opt(load(&t.ai_input)), VIOLET, true, 0.0, 52.0, byp, setter);
+                            });
+                            kcols[1].vertical_centered(|ui| {
+                                rotary_knob(ui, "k-glue", "GLUE", &p.glue, ai_opt(load(&t.ai_glue)), VIOLET, false, 0.0, 52.0, byp, setter);
+                            });
+                        });
                     },
                 );
                 module(
                     &mut cols[2],
                     "IMAGER",
-                    "Stereo width: 0 is mono, 1 leaves the image alone, 2 doubles the side signal. \
-                     The vectorscope shows the result.",
+                    "Stereo width: 0 is mono, 1 leaves the image alone, 2 doubles side energy.",
+                    EMERALD,
                     &p.bypass_img,
                     setter,
                     |ui| {
-                    ui.set_min_height(MODULE_H);
-                    slider(ui, "WIDTH", &p.width, setter);
+                        ui.set_min_height(MODULE_H);
+                        let byp = p.bypass_img.value();
+                        ui.vertical_centered(|ui| {
+                            rotary_knob(ui, "k-width", "WIDTH", &p.width, ai_opt(load(&t.ai_width)), EMERALD, true, 1.0, 56.0, byp, setter);
+                            let corr = scope.correlation;
+                            let (badge, bcol) = if corr < 0.0 {
+                                ("PHASE RISK", CRIMSON)
+                            } else if p.width.value() > 1.25 {
+                                ("WIDE FIELD", EMERALD)
+                            } else if p.width.value() < 0.5 {
+                                ("NARROW / MONO", YELLOW)
+                            } else {
+                                ("BALANCED", EMERALD)
+                            };
+                            ui.label(RichText::new(badge).monospace().size(9.0).color(if byp { DIM } else { bcol }));
+                        });
                     },
                 );
                 module(
                     &mut cols[3],
                     "MAXIMIZER",
-                    "True-peak limiter ceiling and output gain.",
+                    "True-peak lookahead limiter ceiling and output gain.",
+                    AMBER,
                     &p.bypass_max,
                     setter,
                     |ui| {
-                    ui.set_min_height(MODULE_H);
-                    slider(ui, "CEILING", &p.ceiling_db, setter);
-                    slider(ui, "OUTPUT", &p.output_db, setter);
+                        ui.set_min_height(MODULE_H);
+                        let byp = p.bypass_max.value();
+                        ui.add_space(6.0);
+                        ui.columns(2, |kcols| {
+                            kcols[0].vertical_centered(|ui| {
+                                rotary_knob(ui, "k-ceil", "CEILING", &p.ceiling_db, None, AMBER, false, 0.0, 52.0, byp, setter);
+                            });
+                            kcols[1].vertical_centered(|ui| {
+                                rotary_knob(ui, "k-out", "OUTPUT", &p.output_db, ai_opt(load(&t.ai_output)), AMBER, true, 0.0, 52.0, byp, setter);
+                            });
+                        });
                     },
                 );
             });
             ui.add_space(2.0);
 
-            panel(ui, "SHORT-TERM LOUDNESS, LAST 30 s\u{2020}", |ui| {
+            panel(ui, "SHORT-TERM LOUDNESS · 30 s HISTORY†", Some(CYAN), |ui| {
                 history_graph(ui, p, t)
             });
         });
         ui.vertical(|ui| rail(ui, p, t, meters));
     });
 
-    ui.add_space(4.0);
+    ui.add_space(3.0);
     ui.label(small(
-        "* BS.1770-style K-weighted gated loudness (RBJ coefficients); not a certified R128 meter.",
+        "* BS.1770-style K-weighted gated loudness (not certified R128).  ** 4x Lanczos true-peak estimate; 2 ms lookahead reported to host.",
         DIM,
     ));
     ui.label(small(
-        "** 4x Lanczos-interpolated peak estimate, not a certified ITU true-peak meter. The 2 ms limiter lookahead is reported to the host.",
-        DIM,
-    ));
-    ui.label(small(
-        "\u{2020} Ungated K-weighted average over about 3 s. Gain match attenuates whichever of bypass and processed is louder and never boosts, so bypass is not a pure wire while it is on.",
-        DIM,
-    ));
-    ui.label(small(
-        "AI settings are crossfaded with the manual controls by strength; the ceiling stays yours. Weights are distilled from a synthetic reference teacher, not human-mastered audio.",
+        "† ~3 s ungated K-weighted average. Gain match attenuates the louder path without boosting. Weights distilled from a synthetic teacher.",
         DIM,
     ));
 }
@@ -921,7 +1729,6 @@ fn draw(
 mod tests {
     use super::*;
     use nih_plug::wrapper::state::PluginState;
-    use std::f32::consts::TAU;
 
     /// Records the host calls the editor makes: `(kind, param, normalized value)`.
     #[derive(Default)]
@@ -952,12 +1759,10 @@ mod tests {
         }
     }
 
-    /// A plausible mid-session look. The real values need audio.
     fn demo_telemetry() -> Telemetry {
         let t = Telemetry::default();
         let (mut rows, mut seed) = ([0.0f32; 8], 12_345u32);
         for i in 0..4096usize {
-            // Voss-McCartney pink noise: row k refreshes every 2^k samples.
             for (k, row) in rows.iter_mut().enumerate() {
                 if i % (1 << k) == 0 {
                     seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
@@ -967,7 +1772,6 @@ mod tests {
             let bass = 0.18 * (TAU * 55.0 * i as f32 / 48_000.0).sin();
             let air = 0.05 * (TAU * 3_100.0 * i as f32 / 48_000.0).sin();
             let mid = rows.iter().sum::<f32>() * 0.06 + bass;
-            // Mostly mono with some side content, like a typical master.
             t.scope_push(mid + air + rows[0] * 0.03, mid - air - rows[0] * 0.03);
         }
         for i in 0..150 {
@@ -999,7 +1803,6 @@ mod tests {
         t
     }
 
-    /// Runs the real frame code (twice: the first pass only lays out) and returns its content rect.
     fn content_rect(p: &NeuralMasterParams, t: &Telemetry, spec: &Spectrum, scope: &Vectorscope) -> Rect {
         let (w, h) = p.editor_state.size();
         let ctx = egui::Context::default();
@@ -1034,7 +1837,6 @@ mod tests {
         let p = NeuralMasterParams::default();
         let (w, h) = p.editor_state.size();
         let content = content_rect(&p, &demo_telemetry(), &Spectrum::new(), &Vectorscope::new());
-        // 12 px frame margin on every side.
         assert!(
             content.right() <= w as f32 - 12.0 + 0.5 && content.bottom() <= h as f32 - 12.0 + 0.5,
             "content {content:?} overflows {w}x{h}"
@@ -1094,11 +1896,112 @@ mod tests {
             log.iter().all(|c| c.1 == low),
             "only the low band may change"
         );
-        // 40 px above 0 dB on a 190 px (ANALYZER_H) display with +-15 dB: 6.3 dB on a -12..12 range.
         let last = log.iter().rev().find(|c| c.0 == "set").unwrap().2;
         assert!(
-            (last - (40.0 / 95.0 * 15.0 + 12.0) / 24.0).abs() < 0.01,
+            (last - (40.0 / (ANALYZER_H * 0.5) * 15.0 + 12.0) / 24.0).abs() < 0.01,
             "{last}"
         );
     }
+
+    #[test]
+    fn dragging_a_rotary_knob_sets_one_gesture() {
+        let p = NeuralMasterParams::default();
+        let ctx = egui::Context::default();
+        style(&ctx);
+        let gui = StubGui::default();
+        let setter = ParamSetter::new(&gui);
+        let step_knob = |events: Vec<egui::Event>| {
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(200.0, 200.0));
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            let mut knob_rect = Rect::NOTHING;
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    knob_rect = rotary_knob(ui, "test-glue", "GLUE", &p.glue, None, VIOLET, false, 0.0, 52.0, false, &setter);
+                });
+            });
+            knob_rect
+        };
+        step_knob(vec![]);
+        let c = step_knob(vec![]).center();
+        let btn = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        step_knob(vec![egui::Event::PointerMoved(c), btn(c, true)]);
+        step_knob(vec![egui::Event::PointerMoved(pos2(c.x, c.y - 35.0))]);
+        step_knob(vec![btn(pos2(c.x, c.y - 35.0), false)]);
+
+        let log = gui.log.lock().unwrap();
+        let glue = p.glue.as_ptr();
+        let kinds: Vec<_> = log.iter().filter(|c| c.1 == glue).map(|c| c.0).collect();
+        assert_eq!(kinds.first(), Some(&"begin"), "{kinds:?}");
+        assert_eq!(kinds.last(), Some(&"end"), "{kinds:?}");
+        assert_eq!(kinds.iter().filter(|k| **k == "begin").count(), 1);
+        let last = log.iter().rev().find(|c| c.0 == "set").unwrap().2;
+        assert!((last - 35.0 / 140.0).abs() < 0.02, "{last}");
+    }
+
+    #[test]
+    fn double_clicking_rotary_knob_resets_and_dragging_slider_sets_one_gesture() {
+        let p = NeuralMasterParams::default();
+        let ctx = egui::Context::default();
+        style(&ctx);
+        let gui = StubGui::default();
+        let setter = ParamSetter::new(&gui);
+        let step = |events: Vec<egui::Event>| {
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(260.0, 200.0));
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            let mut rects = (Rect::NOTHING, Rect::NOTHING);
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    rects.0 = rotary_knob(ui, "test-ceil", "CEIL", &p.ceiling_db, None, AMBER, false, 0.0, 52.0, false, &setter);
+                    rects.1 = neon_slider(ui, "test-str", &p.ai_strength, CYAN, 100.0, &setter);
+                });
+            });
+            rects
+        };
+        step(vec![]);
+        let (knob_rect, slider_rect) = step(vec![]);
+        let kc = knob_rect.center();
+        let btn = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default()
+        };
+        step(vec![egui::Event::PointerMoved(kc), btn(kc, true)]);
+        step(vec![btn(kc, false)]);
+        step(vec![btn(kc, true)]);
+        step(vec![btn(kc, false)]);
+
+        let sc = slider_rect.center();
+        step(vec![egui::Event::PointerMoved(sc), btn(sc, true)]);
+        step(vec![egui::Event::PointerMoved(pos2(sc.x + 20.0, sc.y))]);
+        step(vec![btn(pos2(sc.x + 20.0, sc.y), false)]);
+
+        let log = gui.log.lock().unwrap();
+        let ceil = p.ceiling_db.as_ptr();
+        let ceil_events: Vec<_> = log.iter().filter(|c| c.1 == ceil).collect();
+        assert_eq!(ceil_events.iter().map(|c| c.0).collect::<Vec<_>>(), vec!["begin", "set", "end"]);
+        assert!((ceil_events[1].2 - p.ceiling_db.default_normalized_value()).abs() < 1e-6);
+
+        let strength = p.ai_strength.as_ptr();
+        let str_kinds: Vec<_> = log.iter().filter(|c| c.1 == strength).map(|c| c.0).collect();
+        assert_eq!(str_kinds.first(), Some(&"begin"));
+        assert_eq!(str_kinds.last(), Some(&"end"));
+        assert_eq!(str_kinds.iter().filter(|k| **k == "begin").count(), 1);
+        let last_str = log.iter().rev().find(|c| c.1 == strength && c.0 == "set").unwrap().2;
+        assert!((last_str - (p.ai_strength.default_normalized_value() + 20.0 / 100.0)).abs() < 0.02, "{last_str}");
+    }
+
 }
