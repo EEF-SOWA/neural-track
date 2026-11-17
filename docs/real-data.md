@@ -117,6 +117,30 @@ masters, deduplicated by song id, as a table plus the Rust array for `tone::DEFA
 The shipped default comes from this command over the 143 SonicMaster masters; the eleven Ozone
 masters in `data/ozone/out` agree within 3 dB per band.
 
+`tone-match` measures what the fit actually achieves. It fits every WAV in a directory, renders
+**only the EQ stage** (no model, no limiter, no level loop) and prints the ten-band error before
+and after, one row per file:
+
+```bash
+./target/release/neural-master-train tone-match data/ozone/in --ref data/ozone/out
+```
+
+`--ref` makes the target the same file name in another directory (a human master); without it the
+target is the built-in median curve. `--max-seconds` (default 60) caps how much of each file is
+measured and rendered. The last line on stderr is the summary.
+
+Results on the local pairs, first 60 s each:
+
+| Target | Mean \|band error\| | Worst band |
+|---|---|---|
+| The matching human master (`--ref`) | 1.05 → **0.53 dB** | 4.19 → **2.71 dB** |
+| The built-in median curve | 4.00 → 3.47 dB | 18.15 → 18.15 dB |
+
+Two conclusions. Fitting to a real master works: the error roughly halves. Fitting an unmastered
+mix to the generic curve barely moves it — the three filters cannot express an 18 dB tilt and
+saturate at the ±3 dB clamp. Raising the clamp to ±6 dB changed those numbers only to 3.32 and
+0.48, so the limit is the filter shape, not the range; a ten-band actuator is the fix.
+
 ## 3. Train
 
 ```bash

@@ -13,8 +13,8 @@ use neural_master_dsp::features::{
 };
 use neural_master_dsp::model::{N_HIDDEN1, N_HIDDEN2};
 use neural_master_dsp::{
-    integrated_lufs, target_trim_step, Analyzer, ChainParams, LoudnessMeter, MasteringChain, Model,
-    ToneMeter, N_BANDS,
+    fit_eq_gains, integrated_lufs, target_trim_step, Analyzer, ChainParams, LoudnessMeter,
+    MasteringChain, Model, ToneMeter, ToneProfile, DEFAULT_TARGET_DB, N_BANDS,
 };
 use std::fs;
 use std::process;
@@ -1500,6 +1500,146 @@ fn tone_target_command(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// `tone-match <in-dir> [--ref <dir>] [--max-seconds N]`: fit the ten-band tone target on every
+/// WAV, render only the EQ stage and report the band error before and after. With `--ref` the
+/// target is the matching file in that directory (a human master), otherwise it is the built-in
+/// master curve. This measures the tone stage on its own: no model, no limiter, no level loop.
+fn tone_match_command(args: &[String]) -> Result<(), String> {
+    let Some(dir) = args.first() else {
+        return Err(
+            "usage: neural-master-train tone-match <in-dir> [--ref <dir>] [--max-seconds N]".into(),
+        );
+    };
+    let mut ref_dir: Option<String> = None;
+    let mut max_seconds = 60.0f32;
+    let mut index = 1;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--ref" => {
+                index += 1;
+                ref_dir = Some(
+                    args.get(index)
+                        .ok_or("--ref needs a directory")?
+                        .clone(),
+                );
+            }
+            "--max-seconds" => {
+                index += 1;
+                max_seconds = args
+                    .get(index)
+                    .and_then(|s| s.parse().ok())
+                    .ok_or("--max-seconds needs a number")?;
+            }
+            other => return Err(format!("unknown argument {other:?}")),
+        }
+        index += 1;
+    }
+
+    let mut files: Vec<String> = Vec::new();
+    for entry in fs::read_dir(dir).map_err(|e| format!("{dir}: {e}"))? {
+        let path = entry.map_err(|e| e.to_string())?.path();
+        if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("wav"))
+        {
+            files.push(path.to_string_lossy().into_owned());
+        }
+    }
+    files.sort();
+    if files.is_empty() {
+        return Err(format!("{dir}: no WAV files"));
+    }
+
+    let measure = |path: &str| -> Result<ToneProfile, String> {
+        let wav = read_wav(path)?;
+        let frames = stereo_frames(&wav);
+        let limit = ((wav.sample_rate * max_seconds) as usize).min(frames.len());
+        let mut meter = ToneMeter::new(wav.sample_rate);
+        for frame in frames.iter().take(limit) {
+            meter.process(frame[0], frame[1]);
+        }
+        Ok(meter.integrated())
+    };
+    let mean_abs = |p: &ToneProfile, t: &ToneProfile| {
+        p.error_to(t).iter().map(|e| e.abs()).sum::<f32>() / N_BANDS as f32
+    };
+
+    println!("file,low_db,mid_db,high_db,mean_before_db,mean_after_db,max_before_db,max_after_db");
+    let (mut sum_before, mut sum_after, mut worst_before, mut worst_after, mut count) =
+        (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0usize);
+    for path in &files {
+        let wav = read_wav(path)?;
+        let frames = stereo_frames(&wav);
+        let limit = ((wav.sample_rate * max_seconds) as usize).min(frames.len());
+        let audio = &frames[..limit];
+        if audio.is_empty() {
+            continue;
+        }
+        let mut meter = ToneMeter::new(wav.sample_rate);
+        for frame in audio {
+            meter.process(frame[0], frame[1]);
+        }
+        let before = meter.integrated();
+        if before.is_flat() {
+            continue;
+        }
+
+        let target = match &ref_dir {
+            Some(reference_dir) => {
+                let name = std::path::Path::new(path)
+                    .file_name()
+                    .ok_or_else(|| format!("{path}: no file name"))?;
+                let reference = std::path::Path::new(reference_dir).join(name);
+                measure(&reference.to_string_lossy())?
+            }
+            None => ToneProfile::from_db(DEFAULT_TARGET_DB),
+        };
+
+        let gains = fit_eq_gains(&before.error_to(&target), wav.sample_rate);
+        let mut chain = MasteringChain::new(wav.sample_rate);
+        chain.set_always_limit(false);
+        chain.set_target(ChainParams {
+            low_db: gains[0],
+            mid_db: gains[1],
+            high_db: gains[2],
+            ..ChainParams::default()
+        });
+        let mut after_meter = ToneMeter::new(wav.sample_rate);
+        for frame in audio {
+            let (l, r) = chain.process(frame[0], frame[1]);
+            after_meter.process(l, r);
+        }
+        let after = after_meter.integrated();
+
+        let (mb, ma) = (mean_abs(&before, &target), mean_abs(&after, &target));
+        let (xb, xa) = (before.max_error_to(&target), after.max_error_to(&target));
+        let name = std::path::Path::new(path)
+            .file_name()
+            .map_or_else(String::new, |s| s.to_string_lossy().into_owned());
+        println!(
+            "{name},{:.2},{:.2},{:.2},{mb:.2},{ma:.2},{xb:.2},{xa:.2}",
+            gains[0], gains[1], gains[2]
+        );
+        sum_before += mb;
+        sum_after += ma;
+        worst_before = worst_before.max(xb);
+        worst_after = worst_after.max(xa);
+        count += 1;
+    }
+    if count == 0 {
+        return Err(format!("{dir}: no readable audio"));
+    }
+    eprintln!(
+        "{count} files: mean |band error| {:.2} -> {:.2} dB, worst band {:.2} -> {:.2} dB",
+        sum_before / count as f32,
+        sum_after / count as f32,
+        worst_before,
+        worst_after
+    );
+    Ok(())
+}
+
 /// Song id of a corpus filename: `1000079_deg2_gt` -> `1000079`, `01-teardrop` unchanged.
 fn group_key(stem: &str) -> String {
     let mut parts: Vec<&str> = stem.split('_').collect();
@@ -1582,6 +1722,13 @@ fn main() {
     }
     if args.first().map(String::as_str) == Some("tone-target") {
         if let Err(e) = tone_target_command(&args[1..]) {
+            eprintln!("error: {e}");
+            process::exit(1);
+        }
+        return;
+    }
+    if args.first().map(String::as_str) == Some("tone-match") {
+        if let Err(e) = tone_match_command(&args[1..]) {
             eprintln!("error: {e}");
             process::exit(1);
         }

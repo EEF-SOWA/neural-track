@@ -64,6 +64,7 @@ cargo run --release -p neural-master-train -- compare ours.wav reference.wav  # 
 cargo run --release -p neural-master-train -- compare-set in/ out/ --out report.csv  # same, one row per pair
 cargo run --release -p neural-master-train -- stats labels.csv    # rows, songs, split and leakage
 cargo run --release -p neural-master-train -- tone-target data/sonicmaster  # median master curve
+cargo run --release -p neural-master-train -- tone-match in/ --ref out/     # tone fit, band error before/after
 cargo run --release -p neural-master-train   # rewrites dsp/src/weights.rs + docs/model-report.md
 cargo test -p neural_master_dsp              # parity test: model vs teacher
 ```
@@ -85,6 +86,10 @@ Swap in weights trained on real mastered material by keeping the same six consta
 | `ai_strength` | Manual ↔ AI crossfade | 0..100% | 80 |
 | `target_lufs` | Loudness target | -24..-8 | -14 |
 | `ai_hold` | Learn 10 s of the loudest passage, then hold the AI suggestion | on/off | off |
+| `bypass` | 10 ms crossfaded bypass | on/off | off |
+| `gain_match` | A/B loudness match (see below) | on/off | off |
+| `ref_match` | Match a ten-band tone target — a dropped reference master, or the built-in curve (see below) | on/off | off |
+| `bypass_eq` / `bypass_dyn` / `bypass_img` / `bypass_max` | Per-module bypass: that module's controls and the AI suggestion for them become neutral (maximizer: output 0 dB, ceiling 0 dBFS) | on/off | off |
 
 The **DELIVERY** panel in the rail has three factory presets that set only what the model does not
 decide — loudness target, ceiling, `ai_strength`, `glue` and `width`:
@@ -97,10 +102,6 @@ decide — loudness target, ceiling, `ai_strength`, `glue` and `width`:
 
 They go through the parameter setter, so the host sees the change and can undo or automate it.
 Input gain, EQ and output trim are left alone: the model and the level loop own those.
-| `bypass` | 10 ms crossfaded bypass | on/off | off |
-| `gain_match` | A/B loudness match (see below) | on/off | off |
-| `ref_match` | Match a ten-band tone target — a dropped reference master, or the built-in curve (see below) | on/off | off |
-| `bypass_eq` / `bypass_dyn` / `bypass_img` / `bypass_max` | Per-module bypass: that module's controls and the AI suggestion for them become neutral (maximizer: output 0 dB, ceiling 0 dBFS) | on/off | off |
 
 With AI off and every control at its default the chain is a bit-exact wire, delayed by the
 96-sample lookahead (gain match is off by default). Enabling AI (the default) or moving any
@@ -134,6 +135,13 @@ The reference is saved with the session (curve and file name) and restored on re
 file dialog: drag and drop is the only loader. The actuator is still three wide bands, so a
 ten-band target is approximated rather than matched band for band.
 
+Measured with `tone-match` (the EQ stage alone, no model, no limiter), fitting to a real master
+of the same song halves the band error: mean |band error| **1.05 → 0.53 dB**, worst band
+**4.19 → 2.71 dB** over the 11 pairs in `data/ozone`. Fitting an unmastered mix to the generic
+median curve is much weaker (**4.00 → 3.47 dB**): three filters cannot bridge an 18 dB tilt, and
+the fit saturates. Raising the clamp from ±3 to ±6 dB only moved those numbers to 3.32 and 0.48,
+so the limit is the filter shape, not the range.
+
 ## Build and test
 
 Requires macOS and a stable Rust toolchain (tested with rustc 1.99.1).
@@ -162,13 +170,13 @@ The `rm -rf` before copying matters: `cp -R src dest` nests bundles if `dest` al
 hosts then silently fail to scan. Bundles are ad-hoc signed and not notarised; Gatekeeper may
 block them. A Developer ID signature and notarisation are required for distribution.
 
-## Verification (2026-11-11)
+## Verification (2026-11-18)
 
 | Check | Result |
 |---|---|
-| `cargo test --workspace` | 55 passed, 0 failed (36 DSP + 18 plugin + 1 trainer) |
+| `cargo test --workspace` | 86 passed, 0 failed (51 DSP + 29 plugin/editor + 6 trainer) |
 | `cargo clippy --workspace --all-targets` | clean, except an upstream `block v0.1.6` future-incompat notice |
-| `clap-validator validate "Neural Master.clap"` | 44 tests: **30 passed, 4 failed, 10 skipped** |
+| `clap-validator validate "Neural Master.clap"` | 44 tests: **30 passed, 4 failed, 10 skipped** — unchanged after the ten-band target, the persisted reference and the new parameter |
 | Same validator on upstream `Crisp.clap` (same nih-plug rev) | 44 tests: **29 passed, 5 failed, 10 skipped** |
 | Standalone `--backend dummy`, 5 s | no panic, no `assert_process_allocs` abort |
 

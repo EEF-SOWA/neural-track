@@ -227,6 +227,11 @@ ten-band curve.
   single-band spike stays inside the limit, a bass-heavy synthetic mix moves measurably
   towards the target through the real chain, and the reference string round-trips (including a
   name with `|` and malformed input).
+- Measured on real audio with `tone-match` (the EQ stage alone, no model, no limiter): against a
+  human master of the same song the mean |band error| halves, 1.05 → 0.53 dB, and the worst band
+  drops 4.19 → 2.71 dB over the 11 pairs in `data/ozone`. Against the built-in median curve an
+  unmastered mix only moves 4.00 → 3.47 dB. Raising the clamp to ±6 dB moved those to 3.32 and
+  0.48, so the ceiling is the three-filter shape, not the range.
 - Not built: a ten-band actuator — the chain still has three filters, so a ten-band target is
   approximated rather than matched band for band. No genre curves.
 
