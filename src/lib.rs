@@ -9,8 +9,9 @@
 use nih_plug::prelude::*;
 use nih_plug_egui::EguiState;
 use neural_master_dsp::{
-    features::N_FEATURES, reference_eq_gains, target_trim_step, Analyzer, ChainParams, Features,
-    GainMatch, MasteringChain, Model, Settings, LOOKAHEAD_SAMPLES,
+    features::N_FEATURES, fit_eq_gains, target_trim_step, tone::N_BANDS, Analyzer, ChainParams,
+    Features, GainMatch, MasteringChain, Model, Settings, ToneMeter, ToneProfile,
+    DEFAULT_TARGET_DB, LOOKAHEAD_SAMPLES,
 };
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -59,11 +60,11 @@ impl Learner {
     }
 }
 
-/// Band-balance target for the reference match: the low/mid/high energy balance of a master the
-/// user loaded. The editor writes it, the audio thread only reads.
+/// Tone target for the reference match: the ten-band shape of a master the user loaded, or the
+/// built-in default when none is loaded. The editor writes it, the audio thread only reads.
 pub struct ReferenceTarget {
     valid: AtomicBool,
-    bands: [AtomicF32; 3],
+    bands: [AtomicF32; N_BANDS],
 }
 
 impl ReferenceTarget {
@@ -74,10 +75,10 @@ impl ReferenceTarget {
         }
     }
 
-    /// Publish a measured balance. Values are clamped to a sane 0..1 range.
-    pub fn set(&self, bands: [f32; 3]) {
+    /// Publish a measured shape in dB. Values are clamped to a sane -60..6 dB range.
+    pub fn set(&self, bands: [f32; N_BANDS]) {
         for (field, value) in self.bands.iter().zip(bands) {
-            field.store(value.clamp(0.0, 1.0), Ordering::Relaxed);
+            field.store(value.clamp(-60.0, 6.0), Ordering::Relaxed);
         }
         self.valid.store(true, Ordering::Release);
     }
@@ -86,7 +87,7 @@ impl ReferenceTarget {
         self.valid.store(false, Ordering::Release);
     }
 
-    pub fn get(&self) -> Option<[f32; 3]> {
+    pub fn get(&self) -> Option<[f32; N_BANDS]> {
         self.valid.load(Ordering::Acquire).then(|| {
             std::array::from_fn(|i| self.bands[i].load(Ordering::Relaxed))
         })
@@ -336,9 +337,13 @@ pub struct NeuralMaster {
     analyzer: Analyzer,
     chain: MasteringChain,
     matcher: GainMatch,
+    /// Ten-band tone meter, fed the same pre-master signal as the analyzer.
+    tone: ToneMeter,
     last_ai: Settings,
-    /// Latest input measurement, used by the reference match between analysis steps.
+    /// Latest input measurement, kept for the learner and for tests.
     last_features: Features,
+    /// Latest input tone shape, the left-hand side of the reference match.
+    last_tone: ToneProfile,
     /// Closed-loop trim (dB) into the limiter that makes the output meet `target_lufs`.
     target_trim: f32,
     learner: Learner,
@@ -364,8 +369,10 @@ impl Default for NeuralMaster {
             analyzer: Analyzer::new(48_000.0),
             chain: MasteringChain::new(48_000.0),
             matcher: GainMatch::new(48_000.0),
+            tone: ToneMeter::new(48_000.0),
             last_ai: Settings::default(),
             last_features: Features::default(),
+            last_tone: ToneProfile::FLAT,
             target_trim: 0.0,
             learner: Learner::default(),
             dry_delay: [(0.0, 0.0); LOOKAHEAD_SAMPLES],
@@ -395,22 +402,18 @@ impl NeuralMaster {
         }
     }
 
-    /// Add the reference master's band-balance correction to a suggestion. The correction is
-    /// limited to ±3 dB per band and clamped to the model's setting ranges.
-    fn reference_matched(&self, mut ai: Settings, features: &Features) -> Settings {
-        if !self.params.ref_match.value() {
+    /// Replace the model's EQ with a tone-target fit. The ten-band error between `tone` and the
+    /// target (the loaded reference, or the built-in master curve) is fitted onto the three EQ
+    /// bands, limited to ±3 dB. Glue, width and gain staging still come from the model.
+    fn reference_matched(&self, mut ai: Settings, tone: &ToneProfile) -> Settings {
+        if !self.params.ref_match.value() || tone.is_flat() {
             return ai;
         }
-        let Some(target) = self.reference.get() else {
-            return ai;
-        };
-        let gains = reference_eq_gains(
-            [features.low_ratio, features.mid_ratio, features.high_ratio],
-            target,
-        );
-        ai.low_db += gains[0];
-        ai.mid_db += gains[1];
-        ai.high_db += gains[2];
+        let target = ToneProfile::from_db(self.reference.get().unwrap_or(DEFAULT_TARGET_DB));
+        let gains = fit_eq_gains(&tone.error_to(&target), self.tone.sample_rate());
+        ai.low_db = gains[0];
+        ai.mid_db = gains[1];
+        ai.high_db = gains[2];
         ai.clamp_to_ranges();
         ai
     }
@@ -424,7 +427,7 @@ impl NeuralMaster {
         } else {
             0.0
         };
-        let ai = self.reference_matched(self.last_ai, &self.last_features);
+        let ai = self.reference_matched(self.last_ai, &self.last_tone);
         let mut target = ChainParams {
             input_db: lerp(manual.input_db, ai.input_db, strength),
             low_db: lerp(manual.low_db, ai.low_db, strength),
@@ -463,6 +466,7 @@ impl NeuralMaster {
         let mut features = self.analyzer.snapshot();
         features.target_lufs = self.params.target_lufs.value();
         self.last_features = features;
+        self.last_tone = self.tone.snapshot();
 
         let t = &self.telemetry;
         t.set(&t.loudness, features.loudness_db);
@@ -487,7 +491,7 @@ impl NeuralMaster {
             Model::infer_settings(&features)
         };
         self.last_ai = ai;
-        let shown = self.reference_matched(ai, &features);
+        let shown = self.reference_matched(ai, &self.last_tone);
         t.set(&t.ai_input, ai.input_db);
         t.set(&t.ai_low, shown.low_db);
         t.set(&t.ai_mid, shown.mid_db);
@@ -573,6 +577,7 @@ impl Plugin for NeuralMaster {
         self.analyzer.prepare(sr);
         self.chain.prepare(sr);
         self.matcher.prepare(sr);
+        self.tone.set_sample_rate(sr);
         // Every path, the wire and bypass included, is delayed by the lookahead. Report it so the
         // DAW can compensate.
         context.set_latency_samples(LOOKAHEAD_SAMPLES as u32);
@@ -586,8 +591,10 @@ impl Plugin for NeuralMaster {
         self.analyzer.reset();
         self.chain.reset();
         self.matcher.reset();
+        self.tone.reset();
         self.last_ai = Settings::default();
         self.last_features = Features::default();
+        self.last_tone = ToneProfile::FLAT;
         self.target_trim = 0.0;
         self.learner = Learner::default();
         self.dry_delay = [(0.0, 0.0); LOOKAHEAD_SAMPLES];
@@ -626,6 +633,7 @@ impl Plugin for NeuralMaster {
             let r = finite_or_zero(right[i]);
 
             self.analyzer.process_sample(l, r);
+            self.tone.process(l, r);
             self.peak_in = self.peak_in.max(l.abs().max(r.abs()));
 
             if self.samples_to_analysis <= 1 {
@@ -770,26 +778,41 @@ mod tests {
             params: Arc::new(params),
             ..Default::default()
         };
-        plugin.reference.set([0.40, 0.45, 0.15]);
-        let features = Features {
-            low_ratio: 0.20,
-            mid_ratio: 0.50,
-            high_ratio: 0.30,
-            ..Default::default()
-        };
+        let target = ToneProfile::from_db(DEFAULT_TARGET_DB);
+        plugin.reference.set(DEFAULT_TARGET_DB);
+
+        // A bass-heavy input: 3 dB more low band and 3 dB less top band than the target.
+        let mut bass_heavy = target;
+        bass_heavy.db[0] += 3.0;
+        bass_heavy.db[1] += 3.0;
+        bass_heavy.db[8] -= 3.0;
         let ai = Settings {
             low_db: 1.0,
             mid_db: -1.0,
             high_db: 0.0,
             ..Default::default()
         };
-        let out = plugin.reference_matched(ai, &features);
-        assert!((out.low_db - 4.0).abs() < 1e-4, "{}", out.low_db);
-        assert!((out.mid_db + 2.2).abs() < 1e-4, "{}", out.mid_db);
-        assert!((out.high_db + 3.0).abs() < 1e-4, "{}", out.high_db);
+        let out = plugin.reference_matched(ai, &bass_heavy);
+        assert!(out.low_db < 0.0, "{}", out.low_db);
+        assert!(out.high_db > 0.0, "{}", out.high_db);
+        assert!(
+            out.low_db >= -neural_master_dsp::MAX_MATCH_DB - 1e-4
+                && out.high_db <= neural_master_dsp::MAX_MATCH_DB + 1e-4
+        );
+        // Tone comes from the curve; everything else still comes from the model.
+        assert_eq!(out.glue, ai.glue);
+        assert_eq!(out.width, ai.width);
+        assert_eq!(out.input_db, ai.input_db);
+        assert_eq!(out.output_db, ai.output_db);
 
+        // An exact match flattens the model's EQ instead of keeping its guess.
+        let matched = plugin.reference_matched(ai, &target);
+        assert_eq!([matched.low_db, matched.mid_db, matched.high_db], [0.0; 3]);
+
+        // Off by default, and no correction before the meter has seen audio.
         let off = NeuralMaster::default();
-        assert_eq!(off.reference_matched(ai, &features), ai, "off by default");
+        assert_eq!(off.reference_matched(ai, &bass_heavy), ai, "off by default");
+        assert_eq!(plugin.reference_matched(ai, &ToneProfile::FLAT), ai);
     }
 
     #[test]

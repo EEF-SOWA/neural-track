@@ -2,7 +2,8 @@ use crate::meters::{self, Meters};
 use crate::spectrum::{self, Spectrum};
 use crate::vectorscope::{self, Vectorscope};
 use crate::{lerp, NeuralMasterParams, ReferenceTarget, Telemetry, HIST_LEN};
-use neural_master_dsp::Analyzer;
+use neural_master_dsp::tone::{CENTERS, N_BANDS};
+use neural_master_dsp::{Analyzer, ToneMeter, DEFAULT_TARGET_DB};
 use nih_plug::prelude::*;
 use nih_plug_egui::create_egui_editor;
 use nih_plug_egui::egui::{
@@ -1098,21 +1099,61 @@ fn read_reference_wav(path: &std::path::Path) -> Result<ReferenceWav, String> {
     })
 }
 
-/// Measure a reference master's low/mid/high balance with the runtime analyzer.
-fn analyze_reference(path: &std::path::Path) -> Result<[f32; 3], String> {
+/// Measure a reference master's ten-band tone shape with the same meter the audio thread runs.
+fn analyze_reference(path: &std::path::Path) -> Result<[f32; N_BANDS], String> {
     let wav = read_reference_wav(path)?;
     if wav.frames.is_empty() {
         return Err("reference has no audio".into());
     }
     let mut analyzer = Analyzer::new(wav.sample_rate);
+    let mut tone = ToneMeter::new(wav.sample_rate);
     for frame in &wav.frames {
         analyzer.process_sample(frame[0], frame[1]);
+        tone.process(frame[0], frame[1]);
     }
-    let features = analyzer.snapshot();
-    if features.loudness_db <= -39.5 {
+    if analyzer.snapshot().loudness_db <= -39.5 {
         return Err("reference is silent or below the analyzer floor".into());
     }
-    Ok([features.low_ratio, features.mid_ratio, features.high_ratio])
+    Ok(tone.integrated().db)
+}
+
+/// Compact ten-band target curve: one bar per band, -40 dB at the floor.
+fn tone_sparkline(ui: &mut Ui, bands: &[f32; N_BANDS], color: Color32) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(46.0, 14.0), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        let step = rect.width() / N_BANDS as f32;
+        for (k, db) in bands.iter().enumerate() {
+            let height = (rect.height() - 2.0) * ((db + 40.0) / 40.0).clamp(0.02, 1.0);
+            let x = rect.left() + k as f32 * step;
+            painter.rect_filled(
+                Rect::from_min_max(
+                    pos2(x + 0.5, rect.bottom() - height),
+                    pos2(x + step - 0.5, rect.bottom()),
+                ),
+                1.0,
+                color.gamma_multiply(0.65),
+            );
+        }
+    }
+    response
+}
+
+/// "31 Hz -14.5 dB ..." in two rows, for the reference tooltip.
+fn band_summary(bands: &[f32; N_BANDS]) -> String {
+    let mut out = String::new();
+    for (k, db) in bands.iter().enumerate() {
+        if k % 5 == 0 && k > 0 {
+            out.push('\n');
+        }
+        let hz = CENTERS[k];
+        if hz >= 1_000.0 {
+            out.push_str(&format!("{:>5.0}k {:>6.1}  ", hz / 1_000.0, db));
+        } else {
+            out.push_str(&format!("{hz:>5.0}  {db:>6.1}  "));
+        }
+    }
+    out
 }
 
 fn handle_reference_drop(
@@ -1721,18 +1762,10 @@ fn draw(
             param_pill(ui, "REF", &p.ref_match, MAGENTA, setter);
             param_pill(ui, "GAIN MATCH", &p.gain_match, CYAN, setter);
             if let Some(bands) = ref_bands {
-                ui.label(
-                    RichText::new(format!(
-                        "{:.0}/{:.0}/{:.0}",
-                        bands[0] * 100.0,
-                        bands[1] * 100.0,
-                        bands[2] * 100.0
-                    ))
-                    .monospace()
-                    .size(9.5)
-                    .color(MAGENTA),
-                )
-                .on_hover_text(format!("Reference: {ref_name}"));
+                tone_sparkline(ui, &bands, MAGENTA).on_hover_text(format!(
+                    "Target curve from {ref_name}:\n{}",
+                    band_summary(&bands)
+                ));
                 if ui.small_button("×").on_hover_text("Clear reference").clicked() {
                     reference.clear();
                     ui.ctx().data_mut(|d| {
@@ -1741,8 +1774,11 @@ fn draw(
                     });
                 }
             } else if ref_status.is_empty() {
-                ui.label(small("DROP REF WAV", DIM))
-                    .on_hover_text("Drop a mastered WAV here to match its low/mid/high balance.");
+                ui.label(small("DROP REF WAV", DIM)).on_hover_text(format!(
+                    "Drop a mastered WAV here to match its ten-band balance. Without one, REF \
+                     matches the built-in master curve:\n{}",
+                    band_summary(&DEFAULT_TARGET_DB)
+                ));
             } else {
                 ui.label(small("REF ERR", CRIMSON)).on_hover_text(ref_status);
             }
@@ -2281,6 +2317,34 @@ mod tests {
     fn reference_reader_accepts_float_wav() {
         let path = std::env::temp_dir().join("neural-master-ref-test.wav");
         let frames = [[0.5f32, -0.5], [0.25, -0.25]];
+        write_float_wav(&path, &frames, 48_000);
+        let wav = read_reference_wav(&path).unwrap();
+        std::fs::remove_file(&path).ok();
+        assert_eq!(wav.sample_rate, 48_000.0);
+        assert_eq!(wav.frames, frames);
+    }
+
+    #[test]
+    fn reference_analysis_measures_a_ten_band_curve() {
+        let path = std::env::temp_dir().join("neural-master-ref-tone.wav");
+        let frames: Vec<[f32; 2]> = (0..48_000)
+            .map(|i| {
+                let s = 0.3 * (TAU * 1_000.0 * i as f32 / 48_000.0).sin();
+                [s, s]
+            })
+            .collect();
+        write_float_wav(&path, &frames, 48_000);
+        let bands = analyze_reference(&path).unwrap();
+        std::fs::remove_file(&path).ok();
+        let peak = (0..N_BANDS)
+            .max_by(|a, b| bands[*a].total_cmp(&bands[*b]))
+            .unwrap();
+        assert_eq!(peak, 5, "a 1 kHz tone belongs in the 1 kHz band: {bands:?}");
+        assert!(bands[peak] > -6.0, "{bands:?}");
+    }
+
+    /// 32-bit IEEE float, stereo, the format the reference reader is most likely to see.
+    fn write_float_wav(path: &std::path::Path, frames: &[[f32; 2]], sample_rate: u32) {
         let data_len = (frames.len() * 8) as u32;
         let mut b = Vec::new();
         b.extend_from_slice(b"RIFF");
@@ -2289,8 +2353,8 @@ mod tests {
         b.extend_from_slice(&16u32.to_le_bytes());
         b.extend_from_slice(&3u16.to_le_bytes());
         b.extend_from_slice(&2u16.to_le_bytes());
-        b.extend_from_slice(&48_000u32.to_le_bytes());
-        b.extend_from_slice(&(48_000u32 * 8).to_le_bytes());
+        b.extend_from_slice(&sample_rate.to_le_bytes());
+        b.extend_from_slice(&(sample_rate * 8).to_le_bytes());
         b.extend_from_slice(&8u16.to_le_bytes());
         b.extend_from_slice(&32u16.to_le_bytes());
         b.extend_from_slice(b"data");
@@ -2300,11 +2364,6 @@ mod tests {
                 b.extend_from_slice(&sample.to_le_bytes());
             }
         }
-        std::fs::write(&path, b).unwrap();
-        let wav = read_reference_wav(&path).unwrap();
-        std::fs::remove_file(&path).ok();
-        assert_eq!(wav.sample_rate, 48_000.0);
-        assert_eq!(wav.frames, frames);
+        std::fs::write(path, b).unwrap();
     }
-
 }

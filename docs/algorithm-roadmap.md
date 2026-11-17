@@ -191,29 +191,41 @@ Was: one-pole splits at 200 Hz and 4 kHz (6 dB/octave), so each band leaked wide
 
 ## Phase G-lite: reference 3-band match (built 2026-11-18)
 
-A stopgap before Phase G, using the existing three-band analyzer and EQ.
+A stopgap before Phase G, using the existing three-band analyzer and EQ. Kept for the UI path
+(the editor still measures a dropped file this way for its summary), superseded by Phase G below.
 
 - The editor accepts a dropped WAV, measures its low/mid/high balance with the runtime
   `Analyzer` (first 60 s) and publishes it through `ReferenceTarget`.
-- While `ref_match` is on, `reference_eq_gains` adds ±3 dB per band, 24 dB per unit ratio
-  difference, to the model's EQ suggestion. `AI Strength` blends it; manual controls stay
-  authoritative.
+- While `ref_match` is on, a ±3 dB per-band EQ correction moved the current input towards that
+  balance (24 dB per unit ratio difference). Superseded by Phase G's `fit_eq_gains`, which fits
+  a ten-band error instead of three ratios.
 - Tested: matching targets give zero, a bass-light mix gets low gain, a mid/high-heavy mix gets
   cuts, and the correction clamps at ±3 dB. The editor test covers the dropped-WAV reader.
 - Limits: input-only, no output feedback; three wide bands; the reference is not persisted and
   drag-and-drop is the only loader. Phase G replaces it with a 10-band target curve.
 
-## Phase G: tonal-balance target (4–6 days)
+## Phase G: tonal-balance target (built 2026-11-18, three-band actuator)
 
-This is the larger change and the one closest to what Ozone does. It also removes the need for
-labelled data for the EQ.
+Was: a three-band ratio match with a hand-set dB-per-ratio slope. Now the target is a measured
+ten-band curve.
 
-- Measure the long-term spectrum in about 10 bands (the GUI FFT code can move to the DSP crate
-  for offline use; the audio thread keeps cheap band filters).
-- Compare with a target curve and derive the EQ gains from the difference, limited to a few dB.
-- Targets: a few genre curves, or a reference track the user loads.
-- The MLP then covers only what a curve cannot: glue, width and gain staging. Or it is retired.
-- Done when the band error against the target falls on the test set and you prefer it by ear.
+- `dsp/src/tone.rs`: ten octave band-passes (Q 1.4, 31.5 Hz – 16 kHz), a profile normalised to
+  the band total and stored in dB, and `fit_eq_gains` — a ridge-regularised least-squares fit of
+  the ten-band error onto the three filter responses from `eq_response_db`, clamped to ±3 dB.
+- Default target: the median shape of the 143 SonicMaster masters, produced by
+  `cargo run -p neural-master-train -- tone-target data/sonicmaster`. The eleven Ozone masters in
+  `data/ozone/out` land within 3 dB of it on every band, so two corpora agree.
+- The editor measures a dropped WAV with the same meter (first 60 s) and publishes the curve
+  through `ReferenceTarget`; the header draws it as a ten-bar sparkline and `×` clears it.
+- While `ref_match` is on the fitted gains replace the model's EQ, so the two corrections cannot
+  stack; glue, width and gain staging still come from the model.
+- Tested: a tone lands in its own band, the fit recovers a known gain set within 0.15 dB, a
+  single-band spike stays inside the limit, and a bass-heavy synthetic mix moves measurably
+  towards the target through the real chain.
+- Not built: a ten-band actuator — the chain still has three filters, so a ten-band target is
+  approximated rather than matched band for band. No genre curves, and the reference is still
+  not persisted with the session. The MLP still supplies the suggestion the correction is
+  added to.
 
 ## Phase H: imager (built 2026-11-18)
 
@@ -270,9 +282,10 @@ per song, so the holdout leaked songs. Fixed before growing the model.
 ## Order and dependencies
 
 A → B → C → D are built. A → B → C first: about a week, and it fixes what users hear first (wrong loudness, moving tone).
-D before pushing loudness hard. E and F are independent. G depends on F. H is independent.
-Phase 0 now runs before F–I: the grouped holdout and `synth` rows are the measurement the later
-phases are judged on.
+D before pushing loudness hard. E and F are independent. G depends on F and is built on top of it.
+H is independent. Phase 0 now runs before F–I: the grouped holdout and `synth` rows are the
+measurement the later phases are judged on. Phase G's ten-band actuator is the remaining half of
+that phase; it needs more filter bands in `Settings`, which changes the model's output layer.
 
 Not planned: multiband dynamics, linear-phase EQ, oversampled processing, certified BS.1770
 metering. Each is a larger project than anything above.

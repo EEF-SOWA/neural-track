@@ -105,6 +105,18 @@ the label row that teaches the model to undo it. No new labelled audio is needed
 - The output header starts with `song`, so a directory of synthesized rows can be concatenated
   and split by song. `--group` defaults to the output file stem.
 
+## 2d. Measure a tone target
+
+The tone match aims at a ten-band curve. `tone-target` prints the median curve of a directory of
+masters, deduplicated by song id, as a table plus the Rust array for `tone::DEFAULT_TARGET_DB`:
+
+```bash
+./target/release/neural-master-train tone-target data/sonicmaster [--max-seconds 45]
+```
+
+The shipped default comes from this command over the 143 SonicMaster masters; the eleven Ozone
+masters in `data/ozone/out` agree within 3 dB per band.
+
 ## 3. Train
 
 ```bash

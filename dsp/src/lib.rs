@@ -16,13 +16,15 @@ pub mod chain;
 pub mod features;
 pub mod gain_match;
 pub mod model;
+pub mod tone;
 pub mod weights;
 
 pub use analysis::{integrated_lufs, Analyzer, LoudnessMeter};
 pub use chain::{eq_response_db, ChainParams, MasteringChain, LOOKAHEAD_SAMPLES};
-pub use features::{reference_eq_gains, Features, Settings};
+pub use features::{Features, Settings};
 pub use gain_match::{target_trim_step, GainMatch};
 pub use model::Model;
+pub use tone::{fit_eq_gains, ToneMeter, ToneProfile, DEFAULT_TARGET_DB, N_BANDS, MAX_MATCH_DB};
 
 #[cfg(test)]
 mod integration {
@@ -91,5 +93,55 @@ mod integration {
         }
         assert!(out_rms > in_rms * 1.3, "in {in_rms} out {out_rms}");
         assert!(peak <= ceiling + 1e-5);
+    }
+
+    #[test]
+    fn the_tone_fit_moves_a_tilted_mix_towards_the_target() {
+        // A static mix with far too much low end and too little air.
+        let frames = (SR * 3.0) as usize;
+        let mix = |i: usize| -> (f32, f32) {
+            let t = i as f32 / SR;
+            let s = 0.06 * (TAU * 55.0 * t).sin()
+                + 0.02 * (TAU * 220.0 * t).sin()
+                + 0.012 * (TAU * 900.0 * t).sin()
+                + 0.003 * (TAU * 5_000.0 * t).sin();
+            (s, s)
+        };
+        let mut meter = ToneMeter::new(SR);
+        for i in 0..frames {
+            let (l, r) = mix(i);
+            meter.process(l, r);
+        }
+        let before = meter.integrated();
+        let target = ToneProfile::from_db(DEFAULT_TARGET_DB);
+        let gains = fit_eq_gains(&before.error_to(&target), SR);
+        assert!(
+            gains.iter().any(|g| g.abs() > 0.5),
+            "a tilted mix should need a correction: {gains:?}"
+        );
+
+        let mut chain = MasteringChain::new(SR);
+        chain.set_target(ChainParams {
+            low_db: gains[0],
+            mid_db: gains[1],
+            high_db: gains[2],
+            ceiling_db: 0.0,
+            ..ChainParams::default()
+        });
+        chain.reset();
+
+        let mut after_meter = ToneMeter::new(SR);
+        for i in 0..frames {
+            let (l, r) = mix(i);
+            let (ol, or) = chain.process(l, r);
+            after_meter.process(ol, or);
+        }
+        let after = after_meter.integrated();
+        assert!(
+            after.max_error_to(&target) < before.max_error_to(&target) - 0.5,
+            "before {:?}\nafter  {:?}\ngains {gains:?}",
+            before.db,
+            after.db
+        );
     }
 }

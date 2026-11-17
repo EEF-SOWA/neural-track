@@ -63,6 +63,7 @@ cargo run --release -p neural-master-train -- synth mix.wav degraded.wav --group
 cargo run --release -p neural-master-train -- compare ours.wav reference.wav  # LUFS/peak/band side by side
 cargo run --release -p neural-master-train -- compare-set in/ out/ --out report.csv  # same, one row per pair
 cargo run --release -p neural-master-train -- stats labels.csv    # rows, songs, split and leakage
+cargo run --release -p neural-master-train -- tone-target data/sonicmaster  # median master curve
 cargo run --release -p neural-master-train   # rewrites dsp/src/weights.rs + docs/model-report.md
 cargo test -p neural_master_dsp              # parity test: model vs teacher
 ```
@@ -86,7 +87,7 @@ Swap in weights trained on real mastered material by keeping the same six consta
 | `ai_hold` | Learn 10 s, then hold the AI suggestion | on/off | off |
 | `bypass` | 10 ms crossfaded bypass | on/off | off |
 | `gain_match` | A/B loudness match (see below) | on/off | off |
-| `ref_match` | Match a dropped reference master's low/mid/high balance (see below) | on/off | off |
+| `ref_match` | Match a ten-band tone target — a dropped reference master, or the built-in curve (see below) | on/off | off |
 | `bypass_eq` / `bypass_dyn` / `bypass_img` / `bypass_max` | Per-module bypass: that module's controls and the AI suggestion for them become neutral (maximizer: output 0 dB, ceiling 0 dBFS) | on/off | off |
 
 With AI off and every control at its default the chain is a bit-exact wire, delayed by the
@@ -103,16 +104,22 @@ means **bypass is not a pure wire while gain match is on**: if the processed sig
 bypassed signal is turned down. The last trim is held through silence so the level does not pump
 between tracks. The editor shows the short-term levels, the active trim and a 30 s history.
 
-## Reference match
+## Tone target
 
-Drop a mastered WAV onto the editor to load its tone. The editor measures the file with the same
-analyzer as the plugin (first 60 s) and stores its low/mid/high energy balance. While `ref_match`
-is on, the assistant adds a ±3 dB per-band EQ correction that moves the current input towards
-that balance. The correction is part of the AI suggestion, so `AI Strength` blends it in and the
-manual controls stay authoritative. The header shows the target percentages; `×` clears it.
+The assistant aims the input at a ten-band tone target. A `ToneMeter` (ten octave band-passes)
+runs on the same pre-master signal as the analyzer, and the difference between its curve and the
+target is fitted onto the three EQ bands by least squares, limited to ±3 dB per band.
+
+With no reference loaded the target is the built-in master curve — the median ten-band shape of
+the 143 SonicMaster masters in `data/sonicmaster`. Drop a mastered WAV onto the editor to replace
+it: the file is measured with the same meter (first 60 s), the header shows its curve, and `×`
+clears it back to the default. While `ref_match` is on, the fitted EQ **replaces** the model's EQ
+(glue, width and gain staging still come from the model), and `AI Strength` blends the result
+with the manual controls.
 
 The reference is not saved with the session and there is no file dialog: drag and drop is the
-only loader. This is a three-band stopgap for the full tonal-balance target in Phase G.
+only loader. The actuator is still three wide bands, so a ten-band target is approximated rather
+than matched band for band.
 
 ## Build and test
 

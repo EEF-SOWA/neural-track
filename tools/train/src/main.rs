@@ -14,6 +14,7 @@ use neural_master_dsp::features::{
 use neural_master_dsp::model::{N_HIDDEN1, N_HIDDEN2};
 use neural_master_dsp::{
     integrated_lufs, target_trim_step, Analyzer, ChainParams, LoudnessMeter, MasteringChain, Model,
+    ToneMeter, N_BANDS,
 };
 use std::fs;
 use std::process;
@@ -1397,6 +1398,123 @@ fn compare_set_command(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// `tone-target <dir> [--max-seconds N]`: median ten-band shape of every master in `dir`.
+///
+/// Files are grouped by song id so the three degraded variants of one SonicMaster track count
+/// once, not three times. Prints a table (median with p10/p90) and a Rust array that can be
+/// pasted into `tone::DEFAULT_TARGET_DB`.
+fn tone_target_command(args: &[String]) -> Result<(), String> {
+    let Some(dir) = args.first() else {
+        return Err("usage: neural-master-train tone-target <dir> [--max-seconds N]".into());
+    };
+    let mut max_seconds = 60.0f32;
+    let mut index = 1;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--max-seconds" => {
+                index += 1;
+                max_seconds = args
+                    .get(index)
+                    .and_then(|s| s.parse().ok())
+                    .ok_or("--max-seconds needs a number")?;
+            }
+            other => return Err(format!("unknown argument {other:?}")),
+        }
+        index += 1;
+    }
+
+    let mut files: Vec<(String, String)> = Vec::new();
+    for entry in fs::read_dir(dir).map_err(|e| format!("{dir}: {e}"))? {
+        let path = entry.map_err(|e| e.to_string())?.path();
+        if !path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("wav"))
+        {
+            continue;
+        }
+        let stem = path
+            .file_stem()
+            .map_or_else(String::new, |s| s.to_string_lossy().into_owned());
+        files.push((group_key(&stem), path.to_string_lossy().into_owned()));
+    }
+    files.sort();
+    if files.is_empty() {
+        return Err(format!("{dir}: no WAV files"));
+    }
+
+    let seen = files.len();
+    let mut profiles: Vec<[f32; N_BANDS]> = Vec::new();
+    let mut last_group = String::new();
+    for (group, path) in &files {
+        if *group == last_group {
+            continue;
+        }
+        last_group = group.clone();
+        let wav = read_wav(path)?;
+        let frames = stereo_frames(&wav);
+        let limit = ((wav.sample_rate * max_seconds) as usize).min(frames.len());
+        let mut meter = ToneMeter::new(wav.sample_rate);
+        for frame in frames.iter().take(limit) {
+            meter.process(frame[0], frame[1]);
+        }
+        if meter.samples() == 0 {
+            continue;
+        }
+        profiles.push(meter.integrated().db);
+    }
+    if profiles.is_empty() {
+        return Err(format!("{dir}: no readable audio"));
+    }
+
+    println!(
+        "{} groups from {seen} files, first {max_seconds:.0} s each",
+        profiles.len()
+    );
+    println!("band,centre_hz,median_db,p10_db,p90_db");
+    let mut median = [0.0f32; N_BANDS];
+    for k in 0..N_BANDS {
+        let mut values: Vec<f32> = profiles.iter().map(|p| p[k]).collect();
+        values.sort_by(f32::total_cmp);
+        median[k] = values[values.len() / 2];
+        let p10 = values[values.len() / 10];
+        let p90 = values[values.len() * 9 / 10];
+        println!(
+            "{k},{:.1},{:.2},{:.2},{:.2}",
+            neural_master_dsp::tone::CENTERS[k],
+            median[k],
+            p10,
+            p90
+        );
+    }
+    println!();
+    println!("pub const DEFAULT_TARGET_DB: [f32; N_BANDS] = [");
+    print!("   ");
+    for (k, value) in median.iter().enumerate() {
+        print!(" {value:.1},");
+        if k % 5 == 4 && k + 1 < N_BANDS {
+            print!("\n   ");
+        }
+    }
+    println!("\n];");
+    Ok(())
+}
+
+/// Song id of a corpus filename: `1000079_deg2_gt` -> `1000079`, `01-teardrop` unchanged.
+fn group_key(stem: &str) -> String {
+    let mut parts: Vec<&str> = stem.split('_').collect();
+    if matches!(parts.last(), Some(&"gt") | Some(&"in") | Some(&"out")) {
+        parts.pop();
+    }
+    if parts
+        .last()
+        .is_some_and(|p| p.strip_prefix("deg").is_some_and(|n| n.parse::<u32>().is_ok()))
+    {
+        parts.pop();
+    }
+    parts.join("_")
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("features") {
@@ -1457,6 +1575,13 @@ fn main() {
             process::exit(2);
         }
         if let Err(e) = stats_command(&args[1]) {
+            eprintln!("error: {e}");
+            process::exit(1);
+        }
+        return;
+    }
+    if args.first().map(String::as_str) == Some("tone-target") {
+        if let Err(e) = tone_target_command(&args[1..]) {
             eprintln!("error: {e}");
             process::exit(1);
         }

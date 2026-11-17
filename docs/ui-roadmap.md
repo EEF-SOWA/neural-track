@@ -126,13 +126,15 @@ Built 2026-11-11, seen only in the headless render.
 - Tested: updated ballistics and gain tests; layout fit. Seen only in the headless render, as a
   still frame, so the motion itself is unseen.
 
-## Reference match (built 2026-11-18)
+## Reference match (built 2026-11-18, ten-band target)
 
-- Drag a WAV onto the editor to measure its low/mid/high balance (first 60 s, same analyzer as
-  the plugin) and load it as the reference target.
-- Header: `REF` pill toggles `ref_match`; the target shows as `LOW/MID/HIGH` percentages with the
-  file name on hover; `×` clears it. A failed load shows `REF ERR` with the reason on hover.
-- The correction is ±3 dB per band and runs inside the AI suggestion, so `AI Strength` blends it.
+- Drag a WAV onto the editor to measure its ten-band tone curve (first 60 s, same `ToneMeter` the
+  audio thread runs) and load it as the target.
+- Header: `REF` pill toggles `ref_match`; the target shows as a ten-bar sparkline with the curve
+  and file name on hover; `×` clears it. A failed load shows `REF ERR` with the reason on hover.
+  With nothing loaded, `REF` matches the built-in master curve.
+- The fitted gains replace the model's EQ (±3 dB per band) while REF is on; glue, width and gain
+  staging still come from the model, and `AI Strength` blends the whole suggestion.
 - Limits: no file dialog, drag-and-drop only; the reference is not persisted; 60 s cap. The
   reader accepts PCM/float/WAVE_FORMAT_EXTENSIBLE and mono or stereo.
 

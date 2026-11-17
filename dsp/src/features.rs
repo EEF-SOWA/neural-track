@@ -14,14 +14,6 @@ pub const N_SETTINGS: usize = 7;
 /// Reference low/mid/high energy balance used by the teacher.
 pub const REFERENCE_BANDS: [f32; 3] = [0.33, 0.45, 0.22];
 
-/// Per-band gain correction that moves `current` ratios towards `target`.
-///
-/// 24 dB per unit ratio difference, limited to ±3 dB. The limit keeps a reference match from
-/// dominating the model's suggestion; the chain still smooths the result per sample.
-pub fn reference_eq_gains(current: [f32; 3], target: [f32; 3]) -> [f32; 3] {
-    std::array::from_fn(|i| ((target[i] - current[i]) * 24.0).clamp(-3.0, 3.0))
-}
-
 /// Physical ranges used to map features and settings to the network's [-1, 1] domain.
 pub const FEATURE_MIN: [f32; N_FEATURES] = [
     -40.0, // loudness_db
@@ -365,15 +357,17 @@ mod tests {
     }
 
     #[test]
-    fn reference_eq_moves_towards_the_target_and_stays_bounded() {
-        assert_eq!(reference_eq_gains([0.33, 0.45, 0.22], [0.33, 0.45, 0.22]), [0.0; 3]);
-
-        let gains = reference_eq_gains([0.20, 0.50, 0.30], [0.33, 0.45, 0.22]);
-        assert!(gains[0] > 0.0, "a bass-light mix needs low gain: {gains:?}");
-        assert!(gains[1] < 0.0, "a mid-heavy mix needs mid cut: {gains:?}");
-        assert!(gains[2] < 0.0, "a bright mix needs high cut: {gains:?}");
-        assert!(gains.iter().all(|g| g.abs() <= 3.0), "{gains:?}");
-
-        assert_eq!(reference_eq_gains([0.0; 3], [1.0, 0.0, 0.0]), [3.0, 0.0, 0.0]);
+    fn reference_master_moves_a_bright_mix_down_and_a_dull_one_up() {
+        let mut bright = Features::default();
+        bright.high_ratio = 0.40;
+        bright.low_ratio = 0.20;
+        bright.mid_ratio = 0.40;
+        let mut dull = Features::default();
+        dull.high_ratio = 0.05;
+        dull.low_ratio = 0.50;
+        dull.mid_ratio = 0.45;
+        let (bright, dull) = (reference_master(&bright), reference_master(&dull));
+        assert!(bright.high_db < 0.0, "{bright:?}");
+        assert!(dull.high_db > 0.0, "{dull:?}");
     }
 }
