@@ -1117,22 +1117,46 @@ fn analyze_reference(path: &std::path::Path) -> Result<[f32; N_BANDS], String> {
 }
 
 /// Compact ten-band target curve: one bar per band, -40 dB at the floor.
-fn tone_sparkline(ui: &mut Ui, bands: &[f32; N_BANDS], color: Color32) -> egui::Response {
+/// Ten-band sparkline over -40..0 dB per band: `target` as dim bars, `live` as a bright line so
+/// the distance to the target is visible while the track plays.
+fn tone_sparkline(
+    ui: &mut Ui,
+    target: &[f32; N_BANDS],
+    live: Option<&[f32; N_BANDS]>,
+    color: Color32,
+) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(vec2(46.0, 14.0), Sense::hover());
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
         let step = rect.width() / N_BANDS as f32;
-        for (k, db) in bands.iter().enumerate() {
-            let height = (rect.height() - 2.0) * ((db + 40.0) / 40.0).clamp(0.02, 1.0);
+        let height = |db: f32| (rect.height() - 2.0) * ((db + 40.0) / 40.0).clamp(0.02, 1.0);
+        for (k, db) in target.iter().enumerate() {
             let x = rect.left() + k as f32 * step;
+            let h = height(*db);
             painter.rect_filled(
                 Rect::from_min_max(
-                    pos2(x + 0.5, rect.bottom() - height),
+                    pos2(x + 0.5, rect.bottom() - h),
                     pos2(x + step - 0.5, rect.bottom()),
                 ),
                 1.0,
-                color.gamma_multiply(0.65),
+                color.gamma_multiply(0.35),
             );
+        }
+        if let Some(live) = live {
+            let points: Vec<egui::Pos2> = live
+                .iter()
+                .enumerate()
+                .map(|(k, db)| {
+                    pos2(
+                        rect.left() + (k as f32 + 0.5) * step,
+                        rect.bottom() - height(*db),
+                    )
+                })
+                .collect();
+            painter.add(egui::Shape::line(
+                points,
+                Stroke::new(1.4_f32, color),
+            ));
         }
     }
     response
@@ -1766,14 +1790,19 @@ fn draw(
             param_pill(ui, "ASSISTANT", &p.ai_assist, AMBER, setter);
             param_pill(ui, "REF", &p.ref_match, MAGENTA, setter);
             param_pill(ui, "GAIN MATCH", &p.gain_match, CYAN, setter);
+            let live: [f32; N_BANDS] = std::array::from_fn(|k| load(&t.tone[k]));
+            // The analyzer reports silence as its -40 dB floor; no audio means no line to draw.
+            let live = (load(&t.loudness) > -39.5).then_some(live);
             if let Some(bands) = ref_bands {
                 let source = if ref_name.is_empty() {
                     "a saved reference".to_string()
                 } else {
                     ref_name.clone()
                 };
-                tone_sparkline(ui, &bands, MAGENTA)
-                    .on_hover_text(format!("Target curve from {source}:\n{}", band_summary(&bands)));
+                tone_sparkline(ui, &bands, live.as_ref(), MAGENTA).on_hover_text(format!(
+                    "Target curve from {source}:\n{}\n\nThe bright line is the input right now.",
+                    band_summary(&bands)
+                ));
                 if ui.small_button("×").on_hover_text("Clear reference").clicked() {
                     reference.clear();
                     if let Ok(mut saved) = p.reference.lock() {
@@ -1782,6 +1811,14 @@ fn draw(
                     ui.ctx()
                         .data_mut(|d| d.remove::<String>(egui::Id::new(REF_STATUS_ID)));
                 }
+            } else if ref_status.is_empty() && p.ref_match.value() {
+                tone_sparkline(ui, &DEFAULT_TARGET_DB, live.as_ref(), MAGENTA).on_hover_text(
+                    format!(
+                        "Built-in master curve (the median of 143 SonicMaster masters):\n{}\n\n\
+                         Drop a mastered WAV to replace it. The bright line is the input now.",
+                        band_summary(&DEFAULT_TARGET_DB)
+                    ),
+                );
             } else if ref_status.is_empty() {
                 ui.label(small("DROP REF WAV", DIM)).on_hover_text(format!(
                     "Drop a mastered WAV here to match its ten-band balance. Without one, REF \

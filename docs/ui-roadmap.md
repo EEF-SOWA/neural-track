@@ -132,7 +132,10 @@ Built 2026-11-11, seen only in the headless render.
   audio thread runs) and load it as the target.
 - Header: `REF` pill toggles `ref_match`; the target shows as a ten-bar sparkline with the curve
   and file name on hover; `×` clears it. A failed load shows `REF ERR` with the reason on hover.
-  With nothing loaded, `REF` matches the built-in master curve.
+  With nothing loaded, `REF` matches the built-in master curve and the header draws that curve.
+- The live ten-band input curve is drawn as a bright line over the dim target bars, so the
+  distance to the target is visible while the track plays. The curve reaches the GUI through
+  `Telemetry::tone`, one atomic per band, updated every analysis step.
 - The fitted gains replace the model's EQ (±3 dB per band) while REF is on; glue, width and gain
   staging still come from the model, and `AI Strength` blends the whole suggestion.
 - The reference is saved with the session (curve and file name) and restored when the project is

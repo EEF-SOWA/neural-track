@@ -168,6 +168,8 @@ pub struct Telemetry {
     pub target_unreachable: AtomicF32,
     /// -1 while following the music, 0..1 while learning, 1 once held.
     pub learn_progress: AtomicF32,
+    /// Live ten-band input shape in dB, the left-hand side of the reference match.
+    pub tone: [AtomicF32; N_BANDS],
     /// Post-chain stereo samples for the GUI spectrum and vectorscope. One writer: the audio thread.
     scope_l: [AtomicF32; SCOPE_LEN],
     scope_r: [AtomicF32; SCOPE_LEN],
@@ -210,6 +212,7 @@ impl Default for Telemetry {
             target_trim_db: AtomicF32::new(0.0),
             target_unreachable: AtomicF32::new(0.0),
             learn_progress: AtomicF32::new(-1.0),
+            tone: std::array::from_fn(|_| AtomicF32::new(0.0)),
             hist_in: std::array::from_fn(|_| AtomicF32::new(-70.0)),
             hist_out: std::array::from_fn(|_| AtomicF32::new(-70.0)),
             hist_pos: AtomicUsize::new(0),
@@ -546,6 +549,9 @@ impl NeuralMaster {
         t.set(&t.low, features.low_ratio);
         t.set(&t.mid, features.mid_ratio);
         t.set(&t.high, features.high_ratio);
+        for (field, db) in t.tone.iter().zip(self.last_tone.db) {
+            t.set(field, db);
+        }
         t.set(&t.ai_active, if self.params.ai_assist.value() { 1.0 } else { 0.0 });
 
         let ai = if self.params.ai_hold.value() {
@@ -814,6 +820,25 @@ mod tests {
             assert!(l.abs() <= ceiling, "sample {i}: {l}");
         }
         assert_eq!(plugin.chain.clamp_count(), 0);
+    }
+
+    /// The editor draws the live input curve over the target, so the ten-band profile has to
+    /// reach telemetry on every analysis step.
+    #[test]
+    fn the_input_tone_curve_reaches_telemetry() {
+        let mut plugin = NeuralMaster::default();
+        for i in 0..96_000 {
+            let s = sine(i, 0.2);
+            plugin.tone.process(s, s);
+        }
+        plugin.run_analysis();
+        let db: [f32; N_BANDS] =
+            std::array::from_fn(|k| Telemetry::get(&plugin.telemetry.tone[k]));
+        assert!(db.iter().all(|d| d.is_finite()), "{db:?}");
+        let loudest = (0..N_BANDS)
+            .max_by(|a, b| db[*a].total_cmp(&db[*b]))
+            .unwrap();
+        assert_eq!(loudest, 5, "1 kHz belongs to the 1 kHz band: {db:?}");
     }
 
     /// With AI off and every control at its default the chain is the input, delayed.

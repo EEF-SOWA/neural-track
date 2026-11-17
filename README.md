@@ -113,9 +113,10 @@ target is fitted onto the three EQ bands by least squares, limited to ±3 dB per
 With no reference loaded the target is the built-in master curve — the median ten-band shape of
 the 143 SonicMaster masters in `data/sonicmaster`. Drop a mastered WAV onto the editor to replace
 it: the file is measured with the same meter (first 60 s), the header shows its curve, and `×`
-clears it back to the default. While `ref_match` is on, the fitted EQ **replaces** the model's EQ
-(glue, width and gain staging still come from the model), and `AI Strength` blends the result
-with the manual controls.
+clears it back to the default. While `ref_match` is on, the header draws the target as dim bars
+with the live input curve as a bright line over them, so the gap is visible while the track plays.
+The fitted EQ **replaces** the model's EQ (glue, width and gain staging still come from the
+model), and `AI Strength` blends the result with the manual controls.
 
 The reference is saved with the session (curve and file name) and restored on reopen. There is no
 file dialog: drag and drop is the only loader. The actuator is still three wide bands, so a
