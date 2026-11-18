@@ -239,7 +239,8 @@ impl Engine {
 
     /// The averaged mix measurement, once enough music has played.
     pub fn mix_summary(&self) -> Option<MixSummary> {
-        self.mix.summary(self.tone.integrated())
+        let target = self.controls.reference.unwrap_or(DEFAULT_TARGET_DB);
+        self.mix.summary(self.tone.integrated(), ToneProfile::from_db(target))
     }
 
     /// The ten-band tone-target gains for `last_tone`.
@@ -309,7 +310,6 @@ impl Engine {
         let mut features = self.analyzer.snapshot();
         features.target_lufs = self.controls.target_lufs;
         self.last_features = features;
-        self.mix.push(&features);
         self.last_tone = self.tone.snapshot();
 
         if self.controls.ai_hold {
@@ -334,6 +334,7 @@ impl Engine {
         } else {
             self.unreachable = false;
         }
+        self.mix.push(&features, self.unreachable);
     }
 
     #[inline]

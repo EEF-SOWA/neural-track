@@ -4,7 +4,9 @@
 //! current playback run, and [`diagnose`] turns the average into at most [`MAX_FINDINGS`] coded
 //! findings; the editor builds the text. No allocation, safe on the audio thread.
 
-use crate::{Features, ToneProfile, DEFAULT_TARGET_DB, MAX_MATCH_DB, N_BANDS};
+use crate::{Features, ToneProfile, MAX_MATCH_DB, N_BANDS};
+#[cfg(test)]
+use crate::DEFAULT_TARGET_DB;
 
 pub const MAX_FINDINGS: usize = 4;
 /// The analyzer reports silence as its -40 dB floor.
@@ -64,6 +66,10 @@ pub struct Finding {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MixSummary {
     pub tone: ToneProfile,
+    /// The curve the tone stage is matching: the loaded reference or the built-in one.
+    pub target: ToneProfile,
+    /// Share of the intervals in which the loudness target was out of reach.
+    pub unreachable: f32,
     pub correlation: f32,
     pub crest_db: f32,
 }
@@ -75,6 +81,7 @@ pub struct MixStats {
     corr_sum: f32,
     crest_sum: f32,
     count: u32,
+    unreachable: u32,
 }
 
 impl MixStats {
@@ -82,13 +89,15 @@ impl MixStats {
         *self = Self::default();
     }
 
-    pub fn push(&mut self, f: &Features) {
+    /// `unreachable` is the loudness loop's verdict for the same interval.
+    pub fn push(&mut self, f: &Features, unreachable: bool) {
         if f.loudness_db <= SILENCE_DB {
             return;
         }
         self.corr_sum += f.correlation;
         self.crest_sum += f.crest_db;
         self.count = self.count.saturating_add(1);
+        self.unreachable += unreachable as u32;
     }
 
     pub fn count(&self) -> u32 {
@@ -96,21 +105,23 @@ impl MixStats {
     }
 
     /// `None` until [`MIN_INTERVALS`] non-silent intervals were seen.
-    pub fn summary(&self, tone: ToneProfile) -> Option<MixSummary> {
+    pub fn summary(&self, tone: ToneProfile, target: ToneProfile) -> Option<MixSummary> {
         (self.count >= MIN_INTERVALS && !tone.is_flat()).then(|| MixSummary {
             tone,
+            target,
+            unreachable: self.unreachable as f32 / self.count as f32,
             correlation: self.corr_sum / self.count as f32,
             crest_db: self.crest_sum / self.count as f32,
         })
     }
 }
 
-/// Up to [`MAX_FINDINGS`] findings, worst first. `unreachable` is the loudness loop's verdict.
-pub fn diagnose(m: &MixSummary, unreachable: bool) -> [Option<Finding>; MAX_FINDINGS] {
+/// Up to [`MAX_FINDINGS`] findings, worst first.
+pub fn diagnose(m: &MixSummary) -> [Option<Finding>; MAX_FINDINGS] {
     // shortcut: fixed 13-slot scratch (10 bands + 3 global rules), grow it with the rule count.
     let mut all: [Option<Finding>; N_BANDS + 3] = [None; N_BANDS + 3];
     for k in 0..N_BANDS {
-        let err = m.tone.db[k] - DEFAULT_TARGET_DB[k];
+        let err = m.tone.db[k] - m.target.db[k];
         let (code, limit, over) = if err > 0.0 {
             let limit = MAX_MATCH_DB.max(BAND_P95_DB[k]);
             (Code::BandExcess, limit, err - limit)
@@ -130,7 +141,8 @@ pub fn diagnose(m: &MixSummary, unreachable: bool) -> [Option<Finding>; MAX_FIND
             severity: (CORRELATION_P5 - m.correlation) * 4.0,
         });
     }
-    if unreachable {
+    // Most of the run, not one interval, so the finding does not flicker.
+    if m.unreachable >= 0.5 {
         let squashed = m.crest_db < CREST_P10_DB;
         all[N_BANDS + 1] = Some(Finding {
             code: if squashed { Code::Squashed } else { Code::TargetTooHot },
@@ -164,13 +176,16 @@ mod tests {
     fn clean() -> MixSummary {
         MixSummary {
             tone: ToneProfile::from_db(DEFAULT_TARGET_DB),
+            target: ToneProfile::from_db(DEFAULT_TARGET_DB),
+            unreachable: 0.0,
             correlation: 0.8,
             crest_db: CREST_P10_DB + 4.0,
         }
     }
 
     fn codes(m: &MixSummary, unreachable: bool) -> Vec<(Code, u8)> {
-        diagnose(m, unreachable).iter().flatten().map(|f| (f.code, f.band)).collect()
+        let m = MixSummary { unreachable: if unreachable { 0.6 } else { 0.4 }, ..*m };
+        diagnose(&m).iter().flatten().map(|f| (f.code, f.band)).collect()
     }
 
     #[test]
@@ -192,6 +207,17 @@ mod tests {
         let mut m = clean();
         m.tone.db[8] -= MAX_MATCH_DB.max(-BAND_P5_DB[8]) + 2.0;
         assert_eq!(codes(&m, false), vec![(Code::BandShort, 8)]);
+    }
+
+    #[test]
+    fn bands_are_judged_against_the_loaded_reference() {
+        let mut dark = clean();
+        for k in 7..N_BANDS {
+            dark.tone.db[k] -= 10.0;
+        }
+        assert!(!codes(&dark, false).is_empty(), "far from the built-in curve");
+        dark.target = dark.tone;
+        assert!(codes(&dark, false).is_empty(), "on the reference it is matching");
     }
 
     #[test]
@@ -218,7 +244,8 @@ mod tests {
         for k in 0..N_BANDS {
             m.tone.db[k] += if k % 2 == 0 { 12.0 } else { -12.0 } + k as f32 * 0.1;
         }
-        let out = diagnose(&m, true);
+        m.unreachable = 1.0;
+        let out = diagnose(&m);
         assert!(out.iter().all(Option::is_some));
         assert_eq!(out[0].unwrap().code, Code::TargetTooHot);
         let sev: Vec<f32> = out.iter().flatten().map(|f| f.severity).collect();
@@ -231,14 +258,15 @@ mod tests {
         let tone = ToneProfile::from_db(DEFAULT_TARGET_DB);
         let loud = Features { loudness_db: -14.0, correlation: 0.5, crest_db: 10.0, ..Features::default() };
         let silent = Features { loudness_db: -40.0, correlation: -1.0, ..Features::default() };
-        for _ in 0..MIN_INTERVALS - 1 {
-            s.push(&loud);
-            s.push(&silent);
+        for i in 0..MIN_INTERVALS - 1 {
+            s.push(&loud, i % 4 == 0);
+            s.push(&silent, true);
         }
-        assert!(s.summary(tone).is_none());
-        s.push(&loud);
-        let m = s.summary(tone).expect("enough intervals");
+        assert!(s.summary(tone, tone).is_none());
+        s.push(&loud, false);
+        let m = s.summary(tone, tone).expect("enough intervals");
         assert!((m.correlation - 0.5).abs() < 1e-5 && (m.crest_db - 10.0).abs() < 1e-4, "{m:?}");
-        assert!(s.summary(ToneProfile::FLAT).is_none(), "no tone yet");
+        assert!((m.unreachable - 13.0 / 50.0).abs() < 1e-5, "silence must not count: {m:?}");
+        assert!(s.summary(ToneProfile::FLAT, tone).is_none(), "no tone yet");
     }
 }

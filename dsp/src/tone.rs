@@ -106,7 +106,8 @@ pub struct ToneMeter {
     /// Per channel, per band, two transposed-direct-form-II states.
     z: [[[f32; 2]; N_BANDS]; 2],
     ema: [f32; N_BANDS],
-    sum: [f32; N_BANDS],
+    /// f64: an f32 sum stops absorbing new samples after about 2^24 of them.
+    sum: [f64; N_BANDS],
     count: u64,
 }
 
@@ -162,7 +163,7 @@ impl ToneMeter {
         }
         for k in 0..N_BANDS {
             self.ema[k] += self.a_smooth * (band[k] - self.ema[k]);
-            self.sum[k] += band[k];
+            self.sum[k] += band[k] as f64;
         }
         self.count = self.count.saturating_add(1);
     }
@@ -174,7 +175,7 @@ impl ToneMeter {
 
     /// Whole-signal shape since the last [`reset`](Self::reset).
     pub fn integrated(&self) -> ToneProfile {
-        ToneProfile::from_energy(&self.sum)
+        ToneProfile::from_energy(&self.sum.map(|e| e as f32))
     }
 
     /// Restart [`integrated`](Self::integrated) without touching the filters or the 500 ms

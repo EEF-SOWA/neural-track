@@ -491,7 +491,7 @@ impl NeuralMaster {
 
         t.set(&t.out_integrated, e.out_lufs.loudness_db());
         t.set(&t.mix_progress, (e.mix.count() as f32 / MIN_INTERVALS as f32).min(1.0));
-        let findings = e.mix_summary().map(|m| diagnose(&m, e.unreachable)).unwrap_or_default();
+        let findings = e.mix_summary().map(|m| diagnose(&m)).unwrap_or_default();
         for (k, f) in findings.iter().enumerate() {
             let (code, value) = f.map_or((0, 0.0), |f| ((f.code as u32) << 8 | f.band as u32, f.value));
             t.mix_codes[k].store(code, Ordering::Relaxed);

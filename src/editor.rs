@@ -1672,7 +1672,7 @@ fn rail(
             TEXT,
             None,
         )
-        .on_hover_text("Integrated loudness of the processed signal since playback started.");
+        .on_hover_text("Integrated loudness of the processed signal since playback started, before gain match and bypass.");
         let (trim_dry, trim_wet) = (load(&t.trim_dry_db), load(&t.trim_wet_db));
         let (matched, matched_color, matched_alert) = if !p.gain_match.value() {
             ("OFF".to_string(), DIM, None)
