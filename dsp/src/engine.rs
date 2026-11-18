@@ -12,6 +12,9 @@ pub const ANALYSIS_INTERVAL_MS: f32 = 200.0;
 /// The assistant pushes the clipper in while the limiter takes more than this and the output is
 /// still under target, so the clipper starts before the loudness loop's 4 dB budget runs out.
 const CLIP_ENGAGE_DB: f32 = 3.0;
+/// The clipper backs out while the output is on target and the limiter's peak reduction stays
+/// under this; the gap to `CLIP_ENGAGE_DB` keeps the two rules from fighting.
+const CLIP_RELEASE_DB: f32 = 1.0;
 /// Clip moves per analysis interval: in over 4 s, back out over 10 s.
 const CLIP_UP: f32 = 0.05;
 const CLIP_DOWN: f32 = 0.02;
@@ -146,6 +149,8 @@ pub struct Engine {
     pub unreachable: bool,
     /// The assistant's clipper amount, loop state like `target_trim`.
     pub ai_clip: f32,
+    /// Lowest limiter gain since the last analysis step, so the clip loop sees every peak.
+    lim_min: f32,
     /// Mix-check averages over the current playback run.
     pub mix: MixStats,
     /// Integrated loudness of the processed signal over the current playback run.
@@ -177,6 +182,7 @@ impl Engine {
             target_trim: 0.0,
             unreachable: false,
             ai_clip: 0.0,
+            lim_min: 1.0,
             mix: MixStats::default(),
             out_lufs: IntegratedMeter::new(sample_rate),
             analyzer: Analyzer::new(sample_rate),
@@ -216,6 +222,7 @@ impl Engine {
         self.target_trim = 0.0;
         self.unreachable = false;
         self.ai_clip = 0.0;
+        self.lim_min = 1.0;
         self.mix.reset();
         self.out_lufs.reset();
         self.learner = Learner::default();
@@ -349,7 +356,8 @@ impl Engine {
                 out_db,
                 limiter_db,
             );
-            self.ai_clip = clip_step(self.ai_clip, self.controls.target_lufs - out_db, limiter_db, out_db);
+            let peak_db = 20.0 * self.lim_min.max(1e-6).log10();
+            self.ai_clip = clip_step(self.ai_clip, self.controls.target_lufs - out_db, peak_db, out_db);
             // A limiter over budget is not the end while the clipper still has room; a trim at its
             // limit is.
             let limiter_bound = limiter_db < -crate::gain_match::MAX_LIMITING_DB;
@@ -357,6 +365,7 @@ impl Engine {
         } else {
             self.unreachable = false;
         }
+        self.lim_min = 1.0;
         self.mix.push(&features, self.unreachable);
     }
 
@@ -372,6 +381,7 @@ impl Engine {
             self.samples_to_analysis -= 1;
         }
         let wet = self.chain.process(l, r);
+        self.lim_min = self.lim_min.min(self.chain.limiter_gain());
         self.out_lufs.process_sample(wet.0, wet.1);
         let dry = std::mem::replace(&mut self.dry_delay[self.dry_idx], (l, r));
         self.dry_idx = (self.dry_idx + 1) % LATENCY_SAMPLES;
@@ -381,13 +391,14 @@ impl Engine {
     }
 }
 
-/// One step of the assistant's clipper loop. `error_db` is target minus output loudness.
-fn clip_step(clip: f32, error_db: f32, limiter_db: f32, out_db: f32) -> f32 {
+/// One step of the assistant's clipper loop. `error_db` is target minus output loudness and
+/// `peak_db` the limiter's largest reduction over the interval (dB, <= 0).
+fn clip_step(clip: f32, error_db: f32, peak_db: f32, out_db: f32) -> f32 {
     if out_db < -60.0 {
         clip
-    } else if error_db > 0.5 && limiter_db < -CLIP_ENGAGE_DB {
+    } else if error_db > 0.5 && peak_db < -CLIP_ENGAGE_DB {
         (clip + CLIP_UP).min(1.0)
-    } else if error_db < -1.0 {
+    } else if error_db < -1.0 || (error_db < 0.5 && peak_db > -CLIP_RELEASE_DB) {
         (clip - CLIP_DOWN).max(0.0)
     } else {
         clip
@@ -500,40 +511,56 @@ mod tests {
         assert_eq!(clip_step(0.0, 2.0, -3.5, -12.0), CLIP_UP, "under target, limiter past 3 dB");
         assert_eq!(clip_step(0.5, 2.0, -2.0, -12.0), 0.5, "limiter still has room");
         assert_eq!(clip_step(0.5, 0.2, -5.0, -12.0), 0.5, "close enough to the target");
+        assert_eq!(clip_step(0.5, 0.2, -2.0, -12.0), 0.5, "between the thresholds: hold");
+        assert_eq!(clip_step(0.5, 0.2, -0.5, -12.0), 0.5 - CLIP_DOWN, "on target, limiter idle");
         assert_eq!(clip_step(0.5, -2.0, -5.0, -12.0), 0.5 - CLIP_DOWN, "overshooting");
         assert_eq!(clip_step(1.0, 2.0, -5.0, -12.0), 1.0, "saturates");
         assert_eq!(clip_step(0.5, 30.0, -5.0, -80.0), 0.5, "silence holds");
     }
 
-    /// A steady hot signal at a club target: the clipper settles instead of breathing, and the
-    /// output gets closer to the target than without it.
-    #[test]
-    fn the_clip_loop_settles_on_a_steady_signal() {
-        let mut seed = 0x9e37_79b9u32;
-        let mut noise = move || {
-            seed ^= seed << 13;
-            seed ^= seed >> 17;
-            seed ^= seed << 5;
-            seed as f32 / u32::MAX as f32 - 0.5
-        };
-        let mut e = Engine::new(48_000.0);
-        let controls = Controls { ai_strength: 1.0, target_lufs: -9.0, ..Controls::default() };
+    /// Noise with a decaying 60 Hz kick: the crest a limiter has to work for. The period does
+    /// not divide the analysis interval, so the analysis phase drifts across the kicks.
+    fn kicks(i: usize, seed: &mut u32) -> f32 {
+        *seed ^= *seed << 13;
+        *seed ^= *seed >> 17;
+        *seed ^= *seed << 5;
+        let t = (i % 23_457) as f32 / 48_000.0;
+        0.03 * (*seed as f32 / u32::MAX as f32 - 0.5)
+            + 0.6 * (-t * 12.0).exp() * (std::f32::consts::TAU * 60.0 * t).sin()
+    }
+
+    /// Run `seconds` with `controls`, returning the clip at every analysis step.
+    fn run_clip(e: &mut Engine, controls: &Controls, seconds: usize, seed: &mut u32) -> Vec<f32> {
         let mut clips = Vec::new();
-        for i in 0..48_000 * 40 {
+        for i in 0..48_000 * seconds {
             if i % 512 == 0 {
-                e.set_controls(&controls);
+                e.set_controls(controls);
             }
-            // Noise with a decaying 60 Hz kick every 500 ms: the crest a limiter has to work for.
-            let t = (i % 24_000) as f32 / 48_000.0;
-            let s = 0.03 * noise() + 0.6 * (-t * 12.0).exp() * (std::f32::consts::TAU * 60.0 * t).sin();
-            if e.process(s, s).analysed && i > 48_000 * 30 {
+            let s = kicks(i, seed);
+            if e.process(s, s).analysed {
                 clips.push(e.ai_clip);
             }
         }
-        let (lo, hi) = clips.iter().fold((f32::MAX, f32::MIN), |(lo, hi), c| (lo.min(*c), hi.max(*c)));
+        clips
+    }
+
+    /// A steady hot signal at a club target: the clipper settles instead of breathing. Then a
+    /// streaming target must take it all the way back out.
+    #[test]
+    fn the_clip_loop_settles_and_lets_go() {
+        let mut seed = 0x9e37_79b9u32;
+        let mut e = Engine::new(48_000.0);
+        let club = Controls { ai_strength: 1.0, target_lufs: -9.0, ..Controls::default() };
+        let clips = run_clip(&mut e, &club, 40, &mut seed);
+        let tail = &clips[clips.len() - 50..];
+        let (lo, hi) = tail.iter().fold((f32::MAX, f32::MIN), |(lo, hi), c| (lo.min(*c), hi.max(*c)));
         assert!(hi > 0.0, "a -9 target on this signal needs the clipper: {hi}");
-        println!("clip settles at {lo}..{hi}, trim {}, unreachable {}", e.target_trim, e.unreachable);
         assert!(hi - lo <= 0.02 + 1e-6, "clip breathes between {lo} and {hi}");
+
+        let stream = Controls { target_lufs: -14.0, ..club };
+        let clips = run_clip(&mut e, &stream, 20, &mut seed);
+        let back = clips.iter().position(|c| *c == 0.0).map(|k| k as f32 * 0.2);
+        assert!(back.is_some_and(|s| s <= 15.0), "clip at -14 after 20 s: {:?}", clips.last());
     }
 
     #[test]

@@ -304,8 +304,10 @@ per song, so the holdout leaked songs. Fixed before growing the model.
   -27.4 dB, oversampled residual -65.7 dB.
 - New host param `clip` (0..1): the threshold walks from 3 dB over the ceiling down to it. The
   assistant raises its own clip (loop state, like the target trim) while the output is under
-  target and the limiter takes more than 3 dB; it backs off only on overshoot. "Out of reach"
-  now waits for the clipper to be fully in.
+  target and the limiter's peak reduction over the 200 ms interval passes 3 dB. It backs off on
+  overshoot, or when the output is on target and the peak reduction stays under 1 dB, so a lower
+  target takes it all the way out. "Out of reach" from limiting now waits for the clipper to be
+  fully in.
 - Limiter fix found on the way: it triggered above `ceiling / margin` but aimed at
   `ceiling * margin`, so a peak just over the ceiling reached the clamp.
 
@@ -322,11 +324,29 @@ steps):
 
 | signal | miss before | miss after | OOR before | OOR after |
 |---|---|---|---|---|
-| pink steady x0.3 | -2.1 | -0.2 | 119 | 0 |
+| pink steady x0.3 | -2.1 | -0.1 | 119 | 0 |
 | pink steady x1 | -2.1 | -0.1 | 125 | 0 |
-| pink steady x3 | -2.1 | -0.3 | 113 | 0 |
+| pink steady x3 | -2.1 | -0.2 | 113 | 0 |
 | pink moving x1 | -2.1 | -0.2 | 108 | 0 |
-| pink moving x3 | -2.1 | -0.3 | 104 | 0 |
+| pink moving x3 | -2.1 | -0.2 | 104 | 0 |
+
+Eight SonicMaster mixes (`<id>_deg1_in.wav`), same command, before = e77e9a0 (clipper, no loop).
+Peak is -1.0 dBFS and clamps are 0 in every row, before and after.
+
+| song | miss before | miss after | OOR before | OOR after | final clip |
+|---|---|---|---|---|---|
+| 1000079 | -1.7 | -0.1 | 105 | 0 | 0.02 |
+| 1001315 | -9.1 | -9.1 | 141 | 141 | 0.00 |
+| 10027 | -1.7 | -0.0 | 94 | 0 | 0.15 |
+| 1002757 | -1.7 | +0.0 | 103 | 0 | 0.03 |
+| 1003509 | -2.7 | -0.2 | 104 | 0 | 0.10 |
+| 1003510 | -2.7 | -0.2 | 96 | 0 | 0.43 |
+| 1003761 | -2.3 | +0.0 | 108 | 0 | 0.08 |
+| 1003815 | -2.5 | -0.2 | 98 | 0 | 0.67 |
+
+1001315 enters at -43.7 LUFS, so the trim hits +12 dB before the limiter matters. Not yet
+listened to: the knee bends from 6 dB under the threshold, the first thing to tune if clip 0.67
+sounds dense.
 
 The x0.1 rows and pink moving x0.3 stay out of reach: the trim is at its +12 dB limit, not the
 limiter. At `--target -14` the clipper never engages and every row is unchanged. `profile`, all

@@ -825,6 +825,8 @@ struct Rendered {
     clamps: u64,
     /// Final closed-loop trim and how many analysis steps reported the target out of reach.
     trim: f32,
+    /// Final assistant clip amount.
+    clip: f32,
     unreachable_steps: usize,
 }
 
@@ -875,6 +877,7 @@ fn render_signal(
         wander,
         clamps: engine.chain.clamp_count(),
         trim: engine.target_trim,
+        clip: engine.ai_clip,
         unreachable_steps: unreachable,
     }
 }
@@ -915,15 +918,15 @@ fn render_command(args: &[String]) -> Result<(), String> {
         if ref_match { "on" } else { "off" }
     );
     println!(
-        "{:<28} {:>7} {:>7} {:>6} {:>7} {:>9} {:>6} {:>6} {:>6} {:>6} {:>5}",
-        "signal", "in", "out", "miss", "peak", "clamps", "dIn", "dEQ", "dOut", "trim", "OOR"
+        "{:<28} {:>7} {:>7} {:>6} {:>7} {:>9} {:>6} {:>6} {:>6} {:>6} {:>5} {:>5}",
+        "signal", "in", "out", "miss", "peak", "clamps", "dIn", "dEQ", "dOut", "trim", "OOR", "clip"
     );
     for (name, sr, frames) in &signals {
         let r = render_signal(frames, *sr, target, strength, ref_match);
         let (lin, lout) = (integrated_lufs(frames, *sr), integrated_lufs(&r.out, *sr));
         let w = r.wander;
         println!(
-            "{:<28} {:>7.1} {:>7.1} {:>+6.1} {:>7.1} {:>9} {:>6.1} {:>6.1} {:>6.1} {:>+6.1} {:>5}",
+            "{:<28} {:>7.1} {:>7.1} {:>+6.1} {:>7.1} {:>9} {:>6.1} {:>6.1} {:>6.1} {:>+6.1} {:>5} {:>5.2}",
             name,
             lin,
             lout,
@@ -935,13 +938,14 @@ fn render_command(args: &[String]) -> Result<(), String> {
             w[3],
             r.trim,
             r.unreachable_steps,
+            r.clip,
         );
         if let Some(dir) = &out_dir {
             let file = std::path::Path::new(name).file_stem().map_or(name.clone(), |s| s.to_string_lossy().into());
             write_wav(&format!("{dir}/{}.wav", file.replace(' ', "_")), &r.out, *sr)?;
         }
     }
-    println!("trim: final closed-loop level trim (dB). OOR: analysis steps with the target out of reach.");
+    println!("trim: final closed-loop level trim (dB). OOR: analysis steps with the target out of reach. clip: final assistant clip.");
     println!("dIn/dEQ/dOut: how far input gain, the largest EQ band and output trim move after the first 5 s (dB).");
     Ok(())
 }
