@@ -89,6 +89,8 @@ pub struct Telemetry {
     pub ai_glue: AtomicF32,
     pub ai_width: AtomicF32,
     pub ai_output: AtomicF32,
+    /// The assistant's clipper amount (0..1).
+    pub ai_clip: AtomicF32,
     pub ai_active: AtomicF32,
     /// Set in `activate`; the GUI needs it to map FFT bins to Hz.
     pub sample_rate: AtomicF32,
@@ -159,6 +161,7 @@ impl Default for Telemetry {
             ai_glue: AtomicF32::new(0.0),
             ai_width: AtomicF32::new(1.0),
             ai_output: AtomicF32::new(0.0),
+            ai_clip: AtomicF32::new(0.0),
             ai_active: AtomicF32::new(0.0),
             sample_rate: AtomicF32::new(48_000.0),
             scope_l: ring(),
@@ -310,6 +313,9 @@ pub struct NeuralMasterParams {
     pub output_db: FloatParam,
     #[id = "ceiling"]
     pub ceiling_db: FloatParam,
+    /// Soft clipper before the limiter.
+    #[id = "clip"]
+    pub clip: FloatParam,
 
     #[id = "ai_assist"]
     pub ai_assist: BoolParam,
@@ -369,6 +375,9 @@ impl Default for NeuralMasterParams {
             width: FloatParam::new("Width", 1.0, FloatRange::Linear { min: 0.0, max: 2.0 }),
             output_db: db_param("Output", -24.0, 24.0, 0.0),
             ceiling_db: db_param("Ceiling", -12.0, 0.0, -1.0),
+            clip: FloatParam::new("Clip", 0.0, FloatRange::Linear { min: 0.0, max: 1.0 })
+                .with_value_to_string(formatters::v2s_f32_percentage(0))
+                .with_string_to_value(formatters::s2v_f32_percentage()),
             ai_assist: BoolParam::new("AI Assist", true),
             ai_strength: FloatParam::new(
                 "AI Strength",
@@ -442,6 +451,7 @@ impl NeuralMaster {
                 ceiling_db: p.ceiling_db.value(),
                 glue: p.glue.value(),
                 width: p.width.value(),
+                clip: p.clip.value(),
                 ..ChainParams::default()
             },
             ai_assist: p.ai_assist.value(),
@@ -487,6 +497,7 @@ impl NeuralMaster {
         t.set(&t.ai_glue, ai.glue);
         t.set(&t.ai_width, ai.width);
         t.set(&t.ai_output, ai.output_db);
+        t.set(&t.ai_clip, e.ai_clip);
 
         let (dry_db, wet_db) = (e.matcher.dry_db(), e.matcher.wet_db());
         let (trim_dry, trim_wet) = e.matcher.trims_db();

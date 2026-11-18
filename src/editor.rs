@@ -1100,6 +1100,8 @@ fn apply_ai(p: &NeuralMasterParams, t: &Telemetry, setter: &ParamSetter<'_>) {
     set(&p.glue, load(&t.ai_glue));
     set(&p.width, load(&t.ai_width));
     set(&p.output_db, load(&t.ai_output) + load(&t.target_trim_db));
+    // The clip loop only adds clipping, so the baked value is whichever is larger.
+    set(&p.clip, p.clip.value().max(load(&t.ai_clip)));
     set(&p.ai_strength, 0.0);
 }
 
@@ -1770,7 +1772,7 @@ fn finding_text(packed: u32, value: f32) -> Option<(String, &'static str, &'stat
         Code::TargetTooHot => (
             "Target out of reach".to_string(),
             "lower the target",
-            "The limiter is at its 4 dB budget and the output is still under target. Lower the target.",
+            "The clipper is fully in, the limiter is at its 4 dB budget, and the output is still under target. Lower the target.",
             AMBER,
         ),
     })
@@ -2246,7 +2248,7 @@ fn draw(
                 module(
                     &mut cols[3],
                     "MAXIMIZER",
-                    "True-peak lookahead limiter ceiling and output gain.",
+                    "Output gain, a soft clipper that shaves peaks before the limiter, and the true-peak lookahead limiter's ceiling.",
                     AMBER,
                     &p.bypass_max,
                     setter,
@@ -2254,12 +2256,15 @@ fn draw(
                         ui.set_min_height(MODULE_H);
                         let byp = p.bypass_max.value();
                         ui.add_space(6.0);
-                        ui.columns(2, |kcols| {
+                        ui.columns(3, |kcols| {
                             kcols[0].vertical_centered(|ui| {
-                                rotary_knob(ui, "k-ceil", "CEILING", &p.ceiling_db, None, AMBER, false, 0.0, 52.0, byp, setter);
+                                rotary_knob(ui, "k-ceil", "CEILING", &p.ceiling_db, None, AMBER, false, 0.0, 44.0, byp, setter);
                             });
                             kcols[1].vertical_centered(|ui| {
-                                rotary_knob(ui, "k-out", "OUTPUT", &p.output_db, ai_opt(load(&t.ai_output)), AMBER, true, 0.0, 52.0, byp, setter);
+                                rotary_knob(ui, "k-clip", "CLIP", &p.clip, ai_opt(load(&t.ai_clip)), AMBER, false, 0.0, 44.0, byp, setter);
+                            });
+                            kcols[2].vertical_centered(|ui| {
+                                rotary_knob(ui, "k-out", "OUTPUT", &p.output_db, ai_opt(load(&t.ai_output)), AMBER, true, 0.0, 44.0, byp, setter);
                             });
                         });
                     },

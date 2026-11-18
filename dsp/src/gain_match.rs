@@ -129,7 +129,7 @@ const MAX_TARGET_TRIM_DB: f32 = 12.0;
 /// about 4 s: slow enough to follow the song's level, not its phrases.
 const TARGET_RATE: f32 = 0.05;
 /// Stop raising the level once the limiter is already taking this much off.
-const MAX_LIMITING_DB: f32 = 4.0;
+pub const MAX_LIMITING_DB: f32 = 4.0;
 
 /// One step of the closed loop that trims the gain into the limiter until the processed signal's
 /// short-term loudness meets `target_lufs`. Call it once per analysis interval with the

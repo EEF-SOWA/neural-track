@@ -295,6 +295,43 @@ per song, so the holdout leaked songs. Fixed before growing the model.
 - Done when the grouped holdout is reported and `synth` rows train without touching the
   SonicMaster labels.
 
+## Phase M2.1: soft clipper (built 2026-11-19)
+
+- `dsp/src/clip.rs`: tanh soft clipper in front of the limiter, knee 6 dB under its threshold.
+  Only the residual `f(u) - u` is 4x oversampled (97-tap Kaiser FIR, beta 8), so below the knee
+  the stage is an exact 24-sample delay. Latency went from 96 to 120 samples on every path.
+- Aliasing, 7 kHz sine clipped hard at 48 kHz (inharmonic over harmonic power): naive curve
+  -27.4 dB, oversampled residual -65.7 dB.
+- New host param `clip` (0..1): the threshold walks from 3 dB over the ceiling down to it. The
+  assistant raises its own clip (loop state, like the target trim) while the output is under
+  target and the limiter takes more than 3 dB; it backs off only on overshoot. "Out of reach"
+  now waits for the clipper to be fully in.
+- Limiter fix found on the way: it triggered above `ceiling / margin` but aimed at
+  `ceiling * margin`, so a peak just over the ceiling reached the clamp.
+
+Sine 6 dB over the ceiling (`the_clipper_takes_reduction_off_the_limiter`):
+
+| clip | THD 100 Hz | THD 1 kHz | mean limiter GR |
+|---|---|---|---|
+| 0 | 0.00 % | 0.04 % | -6.02 dB |
+| 0.5 | 16.7 % | 16.7 % | -1.43 dB |
+| 1 | 20.9 % | 20.9 % | 0.00 dB |
+
+`render --target -9 --strength 1`, built-in set (miss = output minus target, OOR = out-of-reach
+steps):
+
+| signal | miss before | miss after | OOR before | OOR after |
+|---|---|---|---|---|
+| pink steady x0.3 | -2.1 | -0.2 | 119 | 0 |
+| pink steady x1 | -2.1 | -0.1 | 125 | 0 |
+| pink steady x3 | -2.1 | -0.3 | 113 | 0 |
+| pink moving x1 | -2.1 | -0.2 | 108 | 0 |
+| pink moving x3 | -2.1 | -0.3 | 104 | 0 |
+
+The x0.1 rows and pink moving x0.3 stay out of reach: the trim is at its +12 dB limit, not the
+limiter. At `--target -14` the clipper never engages and every row is unchanged. `profile`, all
+stages engaged with clip 0.5: chain 304 ns/sample, process path 336 ns/sample (was 183).
+
 ## Performance (measured 2026-11-18)
 
 `cargo run --release -p neural-master-train -- profile 10` measures the runtime path on synthetic
