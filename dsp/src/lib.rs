@@ -7,12 +7,14 @@
 //! * [`chain`] applies the resulting settings to audio, with per-sample smoothing.
 //!
 //! [`gain_match`] is separate: it matches the loudness of the dry and processed signals for A/B.
+//! [`engine`] ties all of them into the per-sample path the plugin and the offline render share.
 //!
 //! No module here allocates after construction; all of them are safe to call from a real-time
 //! audio thread.
 
 pub mod analysis;
 pub mod chain;
+pub mod engine;
 pub mod features;
 pub mod gain_match;
 pub mod model;

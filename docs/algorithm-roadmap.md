@@ -44,8 +44,9 @@ cargo run --release -p neural-master-train -- render [--target -14] [--strength 
   signal), miss against the target, output sample peak, samples the limiter's hard clamp had to change (since Phase D; before, the share of samples at the ceiling), and how
   far input gain, the largest EQ band and output trim move after the first 5 s.
 - Spectral distance to the input is not built yet; it comes with Phase G.
-- shortcut: the render mirrors `NeuralMaster::process` by hand, so a change there must be
-  repeated in `tools/train`.
+- Since 2026-11-18 the render and the plugin run the same `dsp/src/engine.rs` (`Engine`), so a
+  chain change is made once. The built-in set, `--target -9` and two WAVs printed identical rows
+  before and after the move.
 
 Baseline at the plugin default (strength 0.8, target -14), integrated:
 

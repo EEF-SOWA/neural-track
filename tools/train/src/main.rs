@@ -12,9 +12,10 @@ use neural_master_dsp::features::{
     N_FEATURES, N_SETTINGS, SETTING_MAX, SETTING_MIN,
 };
 use neural_master_dsp::model::{N_HIDDEN1, N_HIDDEN2};
+use neural_master_dsp::engine::{Controls, Engine};
 use neural_master_dsp::{
-    fit_band_gains, integrated_lufs, target_trim_step, Analyzer, ChainParams, LoudnessMeter,
-    MasteringChain, Model, ToneMeter, ToneProfile, DEFAULT_TARGET_DB, N_BANDS,
+    fit_band_gains, integrated_lufs, Analyzer, ChainParams, MasteringChain, ToneMeter,
+    ToneProfile, DEFAULT_TARGET_DB, N_BANDS,
 };
 use std::fs;
 use std::process;
@@ -827,9 +828,9 @@ struct Rendered {
     unreachable_steps: usize,
 }
 
-/// Run a signal through the plugin's own path: analyzer -> model every 200 ms -> chain, with
-/// manual controls at unity, AI strength `strength` and the default -1 dB ceiling.
-/// shortcut: mirrors `NeuralMaster::process` by hand, so a change there must be repeated here.
+/// Run a signal through the plugin's own engine with manual controls at unity, AI strength
+/// `strength` and the default -1 dB ceiling. Controls are re-applied every 512 samples, like a
+/// host buffer.
 fn render_signal(
     frames: &[[f32; 2]],
     sr: f32,
@@ -837,67 +838,30 @@ fn render_signal(
     strength: f32,
     ref_match: bool,
 ) -> Rendered {
-    let mut analyzer = Analyzer::new(sr);
-    let mut tone = ToneMeter::new(sr);
-    let mut chain = MasteringChain::new(sr);
-    chain.set_always_limit(strength > 0.0);
-    let interval = ((sr * 0.2) as usize).max(1);
+    let mut engine = Engine::new(sr);
+    let controls = Controls { ai_strength: strength, target_lufs: target, ref_match, ..Controls::default() };
     let settle = (sr * 5.0) as usize;
-    let neutral = Settings::default().as_array();
     let (mut lo, mut hi) = ([f32::MAX; N_SETTINGS], [f32::MIN; N_SETTINGS]);
     let (mut blo, mut bhi) = ([f32::MAX; N_BANDS], [f32::MIN; N_BANDS]);
-    let mut ai = Settings::default();
-    let mut bands = [0.0f32; N_BANDS];
-    let (mut dry, mut wet) = (LoudnessMeter::new(sr), LoudnessMeter::new(sr));
-    let (mut trim, mut unreachable) = (0.0f32, 0usize);
+    let mut unreachable = 0usize;
     let mut out = Vec::with_capacity(frames.len());
     for (i, &[l, r]) in frames.iter().enumerate() {
-        analyzer.process_sample(l, r);
-        tone.process(l, r);
-        dry.process_sample(l, r);
-        if i % interval == interval - 1 {
-            let mut f = analyzer.snapshot();
-            f.target_lufs = target;
-            ai = Model::infer_settings(&f);
-            // The tone target mirrors the plugin: REF on fits the curve towards the built-in
-            // master shape, gated on the assistant being enabled rather than on strength.
-            let profile = tone.snapshot();
-            bands = if ref_match && !profile.is_flat() {
-                fit_band_gains(
-                    &profile.error_to(&ToneProfile::from_db(DEFAULT_TARGET_DB)),
-                    sr,
-                )
-            } else {
-                [0.0; N_BANDS]
-            };
-            if strength > 0.0 {
-                let limiter_db = 20.0 * chain.limiter_gain().max(1e-6).log10();
-                let step = target_trim_step(trim, target, dry.loudness_db(), wet.loudness_db(), limiter_db);
-                trim = step.0;
-                unreachable += step.1 as usize;
-            }
+        if i % 512 == 0 {
+            engine.set_controls(&controls);
+        }
+        let f = engine.process(l, r);
+        out.push([f.wet.0, f.wet.1]);
+        if f.analysed {
+            unreachable += engine.unreachable as usize;
             if i >= settle {
-                for (k, v) in ai.as_array().into_iter().enumerate() {
+                for (k, v) in engine.last_ai.as_array().into_iter().enumerate() {
                     (lo[k], hi[k]) = (lo[k].min(v), hi[k].max(v));
                 }
-                for (k, v) in bands.iter().enumerate() {
+                for (k, v) in engine.bands().iter().enumerate() {
                     (blo[k], bhi[k]) = (blo[k].min(*v), bhi[k].max(*v));
                 }
             }
         }
-        if i % 512 == 0 {
-            let a = ai.as_array();
-            let blend: [f32; N_SETTINGS] =
-                std::array::from_fn(|k| neutral[k] + (a[k] - neutral[k]) * strength);
-            let mut params = to_chain_params(&settings_from(blend), &bands);
-            if strength > 0.0 {
-                params.output_db += trim;
-            }
-            chain.set_target(params);
-        }
-        let (ol, or) = chain.process(l, r);
-        wet.process_sample(ol, or);
-        out.push([ol, or]);
     }
     let mut wander = [0.0f32; N_SETTINGS + 1];
     for (k, w) in wander.iter_mut().take(N_SETTINGS).enumerate() {
@@ -906,7 +870,13 @@ fn render_signal(
     wander[N_SETTINGS] = (0..N_BANDS)
         .map(|k| (bhi[k] - blo[k]).max(0.0))
         .fold(0.0f32, f32::max);
-    Rendered { out, wander, clamps: chain.clamp_count(), trim, unreachable_steps: unreachable }
+    Rendered {
+        out,
+        wander,
+        clamps: engine.chain.clamp_count(),
+        trim: engine.target_trim,
+        unreachable_steps: unreachable,
+    }
 }
 
 fn peak_db(frames: &[[f32; 2]]) -> f32 {
