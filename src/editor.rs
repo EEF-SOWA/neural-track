@@ -6,9 +6,13 @@ use neural_master_dsp::tone::{CENTERS, N_BANDS};
 use neural_master_dsp::{
     bands_response_db, Analyzer, ToneMeter, DEFAULT_TARGET_DB,
 };
-use nih_plug::prelude::*;
-use nih_plug_egui::create_egui_editor;
-use nih_plug_egui::egui::{
+use nice_plug::context::gui::GuiContext;
+use nice_plug::prelude::*;
+use nice_plug_egui::{
+    create_egui_editor, EguiEditor, EguiEditorState, EguiNiceSettings, NiceEguiApp,
+    RepaintNotifier,
+};
+use egui::{
     self, pos2, vec2, Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, Ui,
 };
 use std::f32::consts::{FRAC_1_SQRT_2, PI, TAU};
@@ -43,37 +47,85 @@ fn load(field: &AtomicF32) -> f32 {
     field.load(Ordering::Relaxed)
 }
 
+/// Logical editor window size; fixed, so the layout tests check the real window.
+pub(crate) const SIZE: (f64, f64) = (900.0, 760.0);
+
+pub struct NeuralMasterEditor {
+    gui_ctx: Option<GuiContext>,
+    params: Arc<NeuralMasterParams>,
+    telemetry: Arc<Telemetry>,
+    reference: Arc<ReferenceTarget>,
+    spectrum: Spectrum,
+    spec_in: Spectrum,
+    scope: Vectorscope,
+    meters: Meters,
+}
+
+impl NiceEguiApp for NeuralMasterEditor {
+    fn build(
+        &mut self,
+        egui_ctx: egui::Context,
+        nice_gui_ctx: GuiContext,
+        _frame: &mut nice_plug_egui::Frame,
+    ) -> Result<(), nice_plug_egui::baseview::HandlerError> {
+        style(&egui_ctx);
+        self.gui_ctx = Some(nice_gui_ctx);
+        Ok(())
+    }
+
+    fn editor_closed(&mut self) {
+        self.gui_ctx = None;
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut nice_plug_egui::Frame) {
+        let Some(gui_ctx) = self.gui_ctx.as_ref() else {
+            return;
+        };
+        let dt = ui.ctx().input(|i| i.stable_dt);
+        self.spectrum.update(&self.telemetry, dt);
+        self.spec_in.update_input(&self.telemetry, dt);
+        self.scope.update(&self.telemetry, dt);
+        self.meters.step(
+            amp_db(load(&self.telemetry.peak_in)),
+            amp_db(load(&self.telemetry.peak_out)),
+            20.0 * load(&self.telemetry.limiter_gain).max(1e-6).log10(),
+            dt,
+        );
+        let setter = gui_ctx.param_setter();
+        frame(
+            ui,
+            &self.params,
+            &self.telemetry,
+            &self.reference,
+            &setter,
+            &self.spectrum,
+            &self.spec_in,
+            &self.scope,
+            &self.meters,
+        );
+    }
+}
+
 pub(crate) fn create(
     params: Arc<NeuralMasterParams>,
     telemetry: Arc<Telemetry>,
     reference: Arc<ReferenceTarget>,
-) -> Option<Box<dyn Editor>> {
+    editor_state: Arc<EguiEditorState>,
+    repaint_notifier: RepaintNotifier,
+) -> Option<EguiEditor<NeuralMasterEditor>> {
     create_egui_editor(
-        params.editor_state.clone(),
-        (Spectrum::new(), Spectrum::new(), Vectorscope::new(), Meters::new()),
-        |ctx, _| style(ctx),
-        move |ctx, setter, (spectrum, spec_in, scope, meters)| {
-            let dt = ctx.input(|i| i.stable_dt);
-            spectrum.update(&telemetry, dt);
-            spec_in.update_input(&telemetry, dt);
-            scope.update(&telemetry, dt);
-            meters.step(
-                amp_db(load(&telemetry.peak_in)),
-                amp_db(load(&telemetry.peak_out)),
-                20.0 * load(&telemetry.limiter_gain).max(1e-6).log10(),
-                dt,
-            );
-            frame(
-                ctx,
-                &params,
-                &telemetry,
-                &reference,
-                setter,
-                spectrum,
-                spec_in,
-                scope,
-                meters,
-            );
+        editor_state,
+        repaint_notifier,
+        EguiNiceSettings::new(),
+        NeuralMasterEditor {
+            gui_ctx: None,
+            params,
+            telemetry,
+            reference,
+            spectrum: Spectrum::new(),
+            spec_in: Spectrum::new(),
+            scope: Vectorscope::new(),
+            meters: Meters::new(),
         },
     )
 }
@@ -91,7 +143,7 @@ fn style(ctx: &egui::Context) {
 /// One GUI frame. Returns the rect the content occupies, so a test can check it fits the window.
 #[allow(clippy::too_many_arguments)]
 fn frame(
-    ctx: &egui::Context,
+    ui: &mut egui::Ui,
     p: &NeuralMasterParams,
     t: &Telemetry,
     reference: &ReferenceTarget,
@@ -103,7 +155,7 @@ fn frame(
 ) -> Rect {
     egui::CentralPanel::default()
         .frame(egui::Frame::default().fill(BG).inner_margin(12.0))
-        .show(ctx, |ui| {
+        .show(ui, |ui| {
             draw(ui, p, t, reference, setter, spec, spec_in, scope, meters);
             // The panel stretches min_rect over the whole window, so the cursor is the real bottom.
             Rect::from_min_max(
@@ -903,7 +955,7 @@ fn eq_display(
         let resp = ui
             .interact(
                 Rect::from_center_size(center, vec2(20.0, 20.0)),
-                egui::Id::new(("eq-node", i)),
+                egui::Id::unique(("eq-node", i)),
                 Sense::click_and_drag(),
             )
             .on_hover_cursor(egui::CursorIcon::ResizeVertical);
@@ -1248,7 +1300,7 @@ fn handle_reference_drop(
 ) {
     let Some(path) = ui
         .ctx()
-        .input(|i| i.raw.dropped_files.iter().find_map(|f| f.path.clone()))
+        .input(|i| i.raw.dropped_files.first().map(|f| f.path().to_path_buf()))
     else {
         return;
     };
@@ -1272,11 +1324,11 @@ fn handle_reference_drop(
             setter.set_parameter(&p.ref_match, true);
             setter.end_set_parameter(&p.ref_match);
             ui.ctx()
-                .data_mut(|d| d.remove::<String>(egui::Id::new(REF_STATUS_ID)));
+                .data_mut(|d| d.remove::<String>(egui::Id::unique(REF_STATUS_ID)));
         }
         Err(e) => {
             ui.ctx().data_mut(|d| {
-                d.insert_temp(egui::Id::new(REF_STATUS_ID), format!("REF ERROR: {e}"));
+                d.insert_temp(egui::Id::unique(REF_STATUS_ID), format!("REF ERROR: {e}"));
             });
         }
     }
@@ -1852,7 +1904,7 @@ fn draw(
     };
     let ref_status = ui
         .ctx()
-        .data(|d| d.get_temp::<String>(egui::Id::new(REF_STATUS_ID)))
+        .data(|d| d.get_temp::<String>(egui::Id::unique(REF_STATUS_ID)))
         .unwrap_or_default();
 
     ui.horizontal(|ui| {
@@ -1900,7 +1952,7 @@ fn draw(
                         saved.clear();
                     }
                     ui.ctx()
-                        .data_mut(|d| d.remove::<String>(egui::Id::new(REF_STATUS_ID)));
+                        .data_mut(|d| d.remove::<String>(egui::Id::unique(REF_STATUS_ID)));
                 }
             } else if ref_status.is_empty() && p.ref_match.value() {
                 tone_sparkline(ui, &DEFAULT_TARGET_DB, live.as_ref(), MAGENTA).on_hover_text(
@@ -2104,19 +2156,15 @@ fn draw(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nih_plug::wrapper::state::PluginState;
 
     /// Records the host calls the editor makes: `(kind, param, normalized value)`.
     #[derive(Default)]
     struct StubGui {
         log: std::sync::Mutex<Vec<(&'static str, ParamPtr, f32)>>,
     }
-    impl GuiContext for StubGui {
+    impl nice_plug::context::gui::GuiContextInner for StubGui {
         fn plugin_api(&self) -> PluginApi {
             PluginApi::Standalone
-        }
-        fn request_resize(&self) -> bool {
-            false
         }
         unsafe fn raw_begin_set_parameter(&self, param: ParamPtr) {
             self.log.lock().unwrap().push(("begin", param, 0.0));
@@ -2133,6 +2181,7 @@ mod tests {
         fn set_state(&self, _: PluginState) {
             unimplemented!()
         }
+        fn request_restart(&self) {}
     }
 
     fn demo_telemetry() -> Telemetry {
@@ -2180,11 +2229,12 @@ mod tests {
     }
 
     fn content_rect(p: &NeuralMasterParams, t: &Telemetry, spec: &Spectrum, spec_in: &Spectrum, scope: &Vectorscope) -> Rect {
-        let (w, h) = p.editor_state.size();
+        let (w, h) = SIZE;
         let ctx = egui::Context::default();
         style(&ctx);
-        let gui = StubGui::default();
-        let setter = ParamSetter::new(&gui);
+        let gui_inner = Arc::new(StubGui::default());
+        let gui = GuiContext::new(gui_inner.clone());
+        let setter = gui.param_setter();
         let mut content = Rect::NOTHING;
         for _ in 0..2 {
             let input = egui::RawInput {
@@ -2194,7 +2244,8 @@ mod tests {
                 )),
                 ..Default::default()
             };
-            let _ = ctx.run(input, |ctx| content = frame(ctx, p, t, &ReferenceTarget::default(), &setter, spec, spec_in, scope, &Meters::new()));
+            let mut out = ctx.run_ui(input, |ui| content = frame(ui, p, t, &ReferenceTarget::default(), &setter, spec, spec_in, scope, &Meters::new()));
+            out.textures_delta.clear();
         }
         content
     }
@@ -2211,7 +2262,7 @@ mod tests {
     #[test]
     fn layout_fits_the_window() {
         let p = NeuralMasterParams::default();
-        let (w, h) = p.editor_state.size();
+        let (w, h) = SIZE;
         let content = content_rect(&p, &demo_telemetry(), &Spectrum::new(), &Spectrum::new(), &Vectorscope::new());
         assert!(
             content.right() <= w as f32 - 12.0 + 0.5 && content.bottom() <= h as f32 - 12.0 + 0.5,
@@ -2227,11 +2278,12 @@ mod tests {
             Spectrum::new(),
             Vectorscope::new(),
         );
-        let (w, h) = p.editor_state.size();
+        let (w, h) = SIZE;
         let ctx = egui::Context::default();
         style(&ctx);
-        let gui = StubGui::default();
-        let setter = ParamSetter::new(&gui);
+        let gui_inner = Arc::new(StubGui::default());
+        let gui = GuiContext::new(gui_inner.clone());
+        let setter = gui.param_setter();
         let step = |events: Vec<egui::Event>| {
             let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(w as f32, h as f32));
             let input = egui::RawInput {
@@ -2239,14 +2291,15 @@ mod tests {
                 events,
                 ..Default::default()
             };
-            let _ = ctx.run(input, |ctx| {
-                frame(ctx, &p, &t, &ReferenceTarget::default(), &setter, &spec, &Spectrum::new(), &scope, &Meters::new());
+            let mut out = ctx.run_ui(input, |ui| {
+                frame(ui, &p, &t, &ReferenceTarget::default(), &setter, &spec, &Spectrum::new(), &scope, &Meters::new());
             });
+            out.textures_delta.clear();
         };
         step(vec![]);
         step(vec![]);
         let node = ctx
-            .read_response(egui::Id::new(("eq-node", 0)))
+            .read_response(egui::Id::unique(("eq-node", 0)))
             .unwrap()
             .rect
             .center();
@@ -2262,7 +2315,7 @@ mod tests {
         step(vec![egui::Event::PointerMoved(up(40.0))]);
         step(vec![button(up(40.0), false)]);
 
-        let log = gui.log.lock().unwrap();
+        let log = gui_inner.log.lock().unwrap();
         let low = p.low_db.as_ptr();
         let kinds: Vec<_> = log.iter().filter(|c| c.1 == low).map(|c| c.0).collect();
         assert_eq!(kinds.first(), Some(&"begin"), "{kinds:?}");
@@ -2284,8 +2337,9 @@ mod tests {
         let p = NeuralMasterParams::default();
         let ctx = egui::Context::default();
         style(&ctx);
-        let gui = StubGui::default();
-        let setter = ParamSetter::new(&gui);
+        let gui_inner = Arc::new(StubGui::default());
+        let gui = GuiContext::new(gui_inner.clone());
+        let setter = gui.param_setter();
         let step_knob = |events: Vec<egui::Event>| {
             let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(200.0, 200.0));
             let input = egui::RawInput {
@@ -2294,11 +2348,12 @@ mod tests {
                 ..Default::default()
             };
             let mut knob_rect = Rect::NOTHING;
-            let _ = ctx.run(input, |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| {
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
                     knob_rect = rotary_knob(ui, "test-glue", "GLUE", &p.glue, None, VIOLET, false, 0.0, 52.0, false, &setter);
                 });
             });
+            out.textures_delta.clear();
             knob_rect
         };
         step_knob(vec![]);
@@ -2313,7 +2368,7 @@ mod tests {
         step_knob(vec![egui::Event::PointerMoved(pos2(c.x, c.y - 35.0))]);
         step_knob(vec![btn(pos2(c.x, c.y - 35.0), false)]);
 
-        let log = gui.log.lock().unwrap();
+        let log = gui_inner.log.lock().unwrap();
         let glue = p.glue.as_ptr();
         let kinds: Vec<_> = log.iter().filter(|c| c.1 == glue).map(|c| c.0).collect();
         assert_eq!(kinds.first(), Some(&"begin"), "{kinds:?}");
@@ -2328,8 +2383,9 @@ mod tests {
         let p = NeuralMasterParams::default();
         let ctx = egui::Context::default();
         style(&ctx);
-        let gui = StubGui::default();
-        let setter = ParamSetter::new(&gui);
+        let gui_inner = Arc::new(StubGui::default());
+        let gui = GuiContext::new(gui_inner.clone());
+        let setter = gui.param_setter();
         let step = |events: Vec<egui::Event>| {
             let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(260.0, 200.0));
             let input = egui::RawInput {
@@ -2338,12 +2394,13 @@ mod tests {
                 ..Default::default()
             };
             let mut rects = (Rect::NOTHING, Rect::NOTHING);
-            let _ = ctx.run(input, |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| {
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
                     rects.0 = rotary_knob(ui, "test-ceil", "CEIL", &p.ceiling_db, None, AMBER, false, 0.0, 52.0, false, &setter);
                     rects.1 = neon_slider(ui, "test-str", &p.ai_strength, CYAN, 100.0, &setter);
                 });
             });
+            out.textures_delta.clear();
             rects
         };
         step(vec![]);
@@ -2365,7 +2422,7 @@ mod tests {
         step(vec![egui::Event::PointerMoved(pos2(sc.x + 20.0, sc.y))]);
         step(vec![btn(pos2(sc.x + 20.0, sc.y), false)]);
 
-        let log = gui.log.lock().unwrap();
+        let log = gui_inner.log.lock().unwrap();
         let ceil = p.ceiling_db.as_ptr();
         let ceil_events: Vec<_> = log.iter().filter(|c| c.1 == ceil).collect();
         assert_eq!(ceil_events.iter().map(|c| c.0).collect::<Vec<_>>(), vec!["begin", "set", "end"]);
@@ -2385,8 +2442,9 @@ mod tests {
         let p = NeuralMasterParams::default();
         let ctx = egui::Context::default();
         style(&ctx);
-        let gui = StubGui::default();
-        let setter = ParamSetter::new(&gui);
+        let gui_inner = Arc::new(StubGui::default());
+        let gui = GuiContext::new(gui_inner.clone());
+        let setter = gui.param_setter();
         let step = |events: Vec<egui::Event>| {
             let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(200.0, 200.0));
             let input = egui::RawInput {
@@ -2395,11 +2453,12 @@ mod tests {
                 ..Default::default()
             };
             let mut rect = Rect::NOTHING;
-            let _ = ctx.run(input, |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| {
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
                     rect = neon_slider(ui, "test-click", &p.target_lufs, AMBER, 100.0, &setter);
                 });
             });
+            out.textures_delta.clear();
             rect
         };
         step(vec![]);
@@ -2414,7 +2473,7 @@ mod tests {
         step(vec![egui::Event::PointerMoved(at), btn(true)]);
         step(vec![btn(false)]);
 
-        let log = gui.log.lock().unwrap();
+        let log = gui_inner.log.lock().unwrap();
         let target = p.target_lufs.as_ptr();
         let events: Vec<_> = log.iter().filter(|c| c.1 == target).collect();
         assert_eq!(events.iter().map(|c| c.0).collect::<Vec<_>>(), vec!["begin", "set", "end"]);
@@ -2427,12 +2486,13 @@ mod tests {
         let t = Telemetry::default();
         t.ai_output.store(3.0, Ordering::Relaxed);
         t.target_trim_db.store(-4.0, Ordering::Relaxed);
-        let gui = StubGui::default();
-        let setter = ParamSetter::new(&gui);
+        let gui_inner = Arc::new(StubGui::default());
+        let gui = GuiContext::new(gui_inner.clone());
+        let setter = gui.param_setter();
 
         apply_ai(&p, &t, &setter);
 
-        let log = gui.log.lock().unwrap();
+        let log = gui_inner.log.lock().unwrap();
         let output = p.output_db.as_ptr();
         let events: Vec<_> = log.iter().filter(|c| c.1 == output).collect();
         assert_eq!(events.iter().map(|c| c.0).collect::<Vec<_>>(), vec!["begin", "set", "end"]);
@@ -2453,8 +2513,9 @@ mod tests {
     #[test]
     fn a_factory_preset_sets_the_delivery_controls() {
         let p = NeuralMasterParams::default();
-        let gui = StubGui::default();
-        let setter = ParamSetter::new(&gui);
+        let gui_inner = Arc::new(StubGui::default());
+        let gui = GuiContext::new(gui_inner.clone());
+        let setter = gui.param_setter();
         let club = FACTORY_PRESETS
             .iter()
             .find(|preset| preset.name == "CLUB")
@@ -2462,7 +2523,7 @@ mod tests {
 
         apply_preset(&p, club, &setter);
 
-        let log = gui.log.lock().unwrap();
+        let log = gui_inner.log.lock().unwrap();
         let value_of = |param: ParamPtr| {
             log.iter()
                 .find(|c| c.1 == param && c.0 == "set")

@@ -5,8 +5,7 @@ members = ["dsp", "tools/train", "xtask"]
 name = "neural_master"
 version = "0.1.0"
 edition = "2021"
-# nih-plug's VST3 bindings (vst3-sys) are GPLv3
-license = "GPL-3.0-or-later"
+license = "ISC"
 
 [lib]
 # lib is needed for the standalone binary in src/main.rs
@@ -14,9 +13,9 @@ crate-type = ["cdylib", "lib"]
 
 [dependencies]
 neural_master_dsp = { path = "dsp" }
-# Pinned to the rev already built in ~/dev/nih-plug
-nih_plug = { git = "https://github.com/robbert-vdh/nih-plug.git", rev = "de421011f41a6d10fc8c7a6084e4f4dee0143683", features = ["assert_process_allocs", "standalone"] }
-nih_plug_egui = { git = "https://github.com/robbert-vdh/nih-plug.git", rev = "de421011f41a6d10fc8c7a6084e4f4dee0143683" }
+egui = { version = "0.37.0", default-features = false, features = ["default_fonts"] }
+nice-plug = { version = "0.4.2", features = ["assert_process_allocs", "standalone"] }
+nice-plug-egui = "0.6.0"
 
 [profile.release]
 lto = "thin"

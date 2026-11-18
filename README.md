@@ -1,6 +1,6 @@
 # Neural Master
 
-An AI-assisted mastering effect built with [nih-plug](https://github.com/robbert-vdh/nih-plug).
+An AI-assisted mastering effect built with [nice-plug](https://crates.io/crates/nice-plug).
 Ships as **VST3**, **CLAP** and a **standalone app** for macOS, with an egui editor.
 
 The "AI" is a small MLP compiled into the plugin binary. Every 200 ms the plugin measures the
@@ -178,22 +178,18 @@ The `rm -rf` before copying matters: `cp -R src dest` nests bundles if `dest` al
 hosts then silently fail to scan. Bundles are ad-hoc signed and not notarised; Gatekeeper may
 block them. A Developer ID signature and notarisation are required for distribution.
 
-## Verification (2026-11-18)
+## Verification (2026-11-18, nice-plug)
 
 | Check | Result |
 |---|---|
-| `cargo test --workspace` | 85 passed, 0 failed (50 DSP + 29 plugin/editor + 6 trainer) |
-| `cargo clippy --workspace --all-targets` | clean, except an upstream `block v0.1.6` future-incompat notice |
-| `clap-validator validate "Neural Master.clap"` | 44 tests: **30 passed, 4 failed, 10 skipped** — unchanged after the ten-band actuator, the 4-output model and REF defaulting on |
-| Same validator on upstream `Crisp.clap` (same nih-plug rev) | 44 tests: **29 passed, 5 failed, 10 skipped** |
-| Standalone `--backend dummy`, 5 s | no panic, no `assert_process_allocs` abort |
+| `cargo test --workspace` | 86 passed, 0 failed |
+| `cargo clippy --workspace --all-targets` | clean |
+| `clap-validator validate "Neural Master.clap"` | 44 tests: **34 passed, 0 failed, 10 skipped** |
 
-The 4 failures are `state-invalid-random` (SIGABRT inside state deserialisation on random bytes)
-and the three `state-reproducibility-*` tests. **All four reproduce identically on nih-plug's own
-`Crisp` plugin built from the same pinned rev**, so they are framework-level state handling issues,
-not this plugin's DSP. All audio-process, denormal, varying-sample-rate, parameter-fuzz and
-transport tests pass. `Crisp` additionally fails `process-varying-sample-rates`, which this plugin
-passes.
+The nih-plug build failed four state tests (`state-invalid-random` and the three
+`state-reproducibility-*`); they pass on nice-plug. Output is flushed of subnormals, which the
+`process-sleep-constant-mask` test checks. Not checked: pluginval on the VST3 and a load in a real
+DAW.
 
 The loudness feature uses **BS.1770-style K-weighting** (two-stage RBJ biquads, 400 ms blocks /
 100 ms sub-blocks, absolute -70 LUFS and relative -10 LU gating). It is still a streaming
@@ -217,7 +213,7 @@ dsp/src/chain.rs         EQ, glue, width, true-peak lookahead limiter + DSP test
 dsp/src/gain_match.rs   A/B loudness match (short-term meters on dry and processed signal)
 tools/train/             offline Adam trainer, generates weights + report
 docs/model-report.md     generated holdout accuracy report
-xtask/                   nih-plug bundler
+xtask/                   nice-plug bundler
 ```
 
 ## Known limitations
@@ -230,13 +226,13 @@ xtask/                   nih-plug bundler
   dBTP certification is implied.
 - Plugin latency is a constant 96 samples (2 ms at 48 kHz) and is reported to the host; changing
   sample rate re-initialises the plugin, so the host re-reports the value.
-- State restore has the four framework-level validator failures described above; verify preset
-  recall in your DAW before relying on it.
+- Verify preset recall in your DAW before relying on it; only `clap-validator` has checked state.
 - Model quality is bounded by the synthetic teacher. Real training data is the main upgrade path —
   see [`docs/real-data.md`](docs/real-data.md) for the `--data` CSV schema and the WAV feature
   extraction command.
 
 ## License
 
-GPL-3.0-or-later. nih-plug's VST3 bindings (`vst3-sys`) are GPLv3, so distributed VST3 builds
-must comply with GPLv3. The full text is in [`LICENSE`](LICENSE).
+ISC. nice-plug is ISC and its VST3 bindings (the `vst3` crate) are MIT/Apache-2.0, so the GPLv3
+requirement of the old nih-plug `vst3-sys` bindings no longer applies. The full text is in
+[`LICENSE`](LICENSE).

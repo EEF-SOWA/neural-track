@@ -1,13 +1,13 @@
 #![allow(semicolon_in_expressions_from_non_local_macros, clippy::field_reassign_with_default)]
-//! Neural Master -- an AI-assisted mastering plugin built on nih-plug.
+//! Neural Master -- an AI-assisted mastering plugin built on nice-plug.
 //!
 //! The "AI" is a small MLP compiled into the binary. Every 200 ms the plugin measures the input
 //! signal, runs inference on the audio thread (no allocation, no network) and blends the result
 //! into the mastering chain's smoothed targets. Manual parameters and host automation remain in
 //! control: AI strength is a crossfade between the two sets of values.
 
-use nih_plug::prelude::*;
-use nih_plug_egui::EguiState;
+use nice_plug::{editor::dpi::LogicalSize, prelude::*};
+use nice_plug_egui::{EguiEditor, EguiEditorState, RepaintNotifier};
 use neural_master_dsp::{
     features::N_FEATURES, fit_band_gains, target_trim_step, tone::N_BANDS, Analyzer, ChainParams,
     Features, GainMatch, MasteringChain, Model, Settings, ToneMeter, ToneProfile,
@@ -155,7 +155,7 @@ pub struct Telemetry {
     pub ai_width: AtomicF32,
     pub ai_output: AtomicF32,
     pub ai_active: AtomicF32,
-    /// Set in `initialize`; the GUI needs it to map FFT bins to Hz.
+    /// Set in `activate`; the GUI needs it to map FFT bins to Hz.
     pub sample_rate: AtomicF32,
     /// Short-term loudness (LUFS-like dB) of the dry input and of the processed signal.
     pub st_in: AtomicF32,
@@ -336,9 +336,6 @@ pub fn decode_reference(text: &str) -> Option<(String, [f32; N_BANDS])> {
 
 #[derive(Params)]
 pub struct NeuralMasterParams {
-    #[persist = "editor-state-v3"]
-    pub editor_state: Arc<EguiState>,
-
     #[id = "input"]
     pub input_db: FloatParam,
     #[id = "low"]
@@ -397,7 +394,6 @@ fn db_param(name: &'static str, min: f32, max: f32, default: f32) -> FloatParam 
 impl Default for NeuralMasterParams {
     fn default() -> Self {
         Self {
-            editor_state: EguiState::from_size(900, 760),
             input_db: db_param("Input", -24.0, 24.0, 0.0),
             low_db: db_param("Low shelf", -12.0, 12.0, 0.0),
             mid_db: db_param("Mid", -12.0, 12.0, 0.0),
@@ -436,6 +432,8 @@ impl Default for NeuralMasterParams {
 
 pub struct NeuralMaster {
     params: Arc<NeuralMasterParams>,
+    editor_state: Arc<EguiEditorState>,
+    repaint_notifier: RepaintNotifier,
     telemetry: Arc<Telemetry>,
     reference: Arc<ReferenceTarget>,
 
@@ -469,6 +467,8 @@ impl Default for NeuralMaster {
     fn default() -> Self {
         Self {
             params: Arc::new(NeuralMasterParams::default()),
+            editor_state: EguiEditorState::from_size(LogicalSize::new(editor::SIZE.0, editor::SIZE.1), 1.0),
+            repaint_notifier: RepaintNotifier::new(),
             telemetry: Arc::new(Telemetry::default()),
             reference: Arc::new(ReferenceTarget::new()),
             analyzer: Analyzer::new(48_000.0),
@@ -650,6 +650,16 @@ fn finite_or_zero(x: f32) -> f32 {
     }
 }
 
+/// Filter tails decay through the subnormal range; hosts and the CLAP validator reject them.
+#[inline]
+fn flush_subnormal(x: f32) -> f32 {
+    if x.abs() < f32::MIN_POSITIVE {
+        0.0
+    } else {
+        x
+    }
+}
+
 impl Plugin for NeuralMaster {
     const NAME: &'static str = "Neural Master";
     const VENDOR: &'static str = "Sungha";
@@ -665,6 +675,7 @@ impl Plugin for NeuralMaster {
 
     const SAMPLE_ACCURATE_AUTOMATION: bool = false;
 
+    type Editor = EguiEditor<editor::NeuralMasterEditor>;
     type SysExMessage = ();
     type BackgroundTask = ();
 
@@ -672,19 +683,21 @@ impl Plugin for NeuralMaster {
         self.params.clone()
     }
 
-    fn editor(&mut self, _async_executor: AsyncExecutor<Self>) -> Option<Box<dyn Editor>> {
+    fn editor(&mut self, _async_executor: AsyncExecutor<Self>) -> Option<Self::Editor> {
         editor::create(
             self.params.clone(),
             self.telemetry.clone(),
             self.reference.clone(),
+            self.editor_state.clone(),
+            self.repaint_notifier.clone(),
         )
     }
 
-    fn initialize(
+    fn activate(
         &mut self,
         _audio_io_layout: &AudioIOLayout,
         buffer_config: &BufferConfig,
-        context: &mut impl InitContext<Self>,
+        context: &mut impl ActivateContext<Self>,
     ) -> bool {
         let sr = buffer_config.sample_rate;
         self.telemetry.sample_rate.store(sr, Ordering::Relaxed);
@@ -752,7 +765,7 @@ impl Plugin for NeuralMaster {
 
         let bypass_target = if self.params.bypass.value() { 0.0 } else { 1.0 };
         let match_on = self.params.gain_match.value();
-        let editor_open = self.params.editor_state.is_open();
+        let editor_open = self.editor_state.is_open();
 
         for i in 0..n {
             let l = finite_or_zero(left[i]);
@@ -776,8 +789,8 @@ impl Plugin for NeuralMaster {
             let (gain_dry, gain_wet) = self.matcher.process((l, r), (wet_l, wet_r), match_on);
             self.bypass_mix += self.bypass_coeff * (bypass_target - self.bypass_mix);
             let mix = self.bypass_mix;
-            left[i] = l * gain_dry * (1.0 - mix) + wet_l * gain_wet * mix;
-            right[i] = r * gain_dry * (1.0 - mix) + wet_r * gain_wet * mix;
+            left[i] = flush_subnormal(l * gain_dry * (1.0 - mix) + wet_l * gain_wet * mix);
+            right[i] = flush_subnormal(r * gain_dry * (1.0 - mix) + wet_r * gain_wet * mix);
             let out_peak = left[i].abs().max(right[i].abs());
             self.peak_out = self.peak_out.max(out_peak);
             // The true peak is never below the sample peak, which also covers the dry path in bypass.
@@ -835,8 +848,8 @@ impl Vst3Plugin for NeuralMaster {
     ];
 }
 
-nih_export_clap!(NeuralMaster);
-nih_export_vst3!(NeuralMaster);
+nice_export_clap!(NeuralMaster);
+nice_export_vst3!(NeuralMaster);
 
 #[cfg(test)]
 mod tests {
@@ -1073,5 +1086,7 @@ mod tests {
         assert_eq!(finite_or_zero(f32::NAN), 0.0);
         assert_eq!(finite_or_zero(f32::INFINITY), 0.0);
         assert_eq!(finite_or_zero(-0.25), -0.25);
+        assert_eq!(flush_subnormal(1e-40), 0.0);
+        assert_eq!(flush_subnormal(-0.25), -0.25);
     }
 }
