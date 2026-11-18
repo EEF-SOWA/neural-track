@@ -4,7 +4,7 @@
 use crate::diagnose::{MixStats, MixSummary};
 use crate::features::N_FEATURES;
 use crate::{
-    fit_band_gains, target_trim_step, Analyzer, ChainParams, Features, GainMatch, MasteringChain,
+    fit_band_gains, target_trim_step, Analyzer, IntegratedMeter, ChainParams, Features, GainMatch, MasteringChain,
     Model, Settings, ToneMeter, ToneProfile, DEFAULT_TARGET_DB, LOOKAHEAD_SAMPLES, N_BANDS,
 };
 
@@ -139,6 +139,8 @@ pub struct Engine {
     pub unreachable: bool,
     /// Mix-check averages over the current playback run.
     pub mix: MixStats,
+    /// Integrated loudness of the processed signal over the current playback run.
+    pub out_lufs: IntegratedMeter,
     analyzer: Analyzer,
     controls: Controls,
     learner: Learner,
@@ -166,6 +168,7 @@ impl Engine {
             target_trim: 0.0,
             unreachable: false,
             mix: MixStats::default(),
+            out_lufs: IntegratedMeter::new(sample_rate),
             analyzer: Analyzer::new(sample_rate),
             controls: Controls::default(),
             learner: Learner::default(),
@@ -188,6 +191,7 @@ impl Engine {
         self.chain.prepare(sample_rate);
         self.matcher.prepare(sample_rate);
         self.tone.set_sample_rate(sample_rate);
+        self.out_lufs.prepare(sample_rate);
         self.set_interval(sample_rate);
     }
 
@@ -202,6 +206,7 @@ impl Engine {
         self.target_trim = 0.0;
         self.unreachable = false;
         self.mix.reset();
+        self.out_lufs.reset();
         self.learner = Learner::default();
         self.dry_delay = [(0.0, 0.0); LOOKAHEAD_SAMPLES];
         self.dry_idx = 0;
@@ -229,6 +234,7 @@ impl Engine {
     pub fn reset_mix(&mut self) {
         self.mix.reset();
         self.tone.reset_integrated();
+        self.out_lufs.reset();
     }
 
     /// The averaged mix measurement, once enough music has played.
@@ -342,6 +348,7 @@ impl Engine {
             self.samples_to_analysis -= 1;
         }
         let wet = self.chain.process(l, r);
+        self.out_lufs.process_sample(wet.0, wet.1);
         let dry = std::mem::replace(&mut self.dry_delay[self.dry_idx], (l, r));
         self.dry_idx = (self.dry_idx + 1) % LOOKAHEAD_SAMPLES;
         // Both paths are measured before any trim and before the bypass mix.

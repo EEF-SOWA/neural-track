@@ -22,7 +22,7 @@ pub mod model;
 pub mod tone;
 pub mod weights;
 
-pub use analysis::{integrated_lufs, Analyzer, LoudnessMeter};
+pub use analysis::{integrated_lufs, Analyzer, IntegratedMeter, LoudnessMeter};
 pub use chain::{
     band_response_db, bands_response_db, eq_response_db, ChainParams, MasteringChain,
     LOOKAHEAD_SAMPLES,

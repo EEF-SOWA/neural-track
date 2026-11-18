@@ -459,6 +459,117 @@ impl LoudnessMeter {
     }
 }
 
+/// Histogram bins of the streaming integrated meter: 0.05 LU from the -70 LUFS gate up to +6.
+const HIST_BIN_LU: f32 = 0.05;
+const HIST_BINS: usize = 1_520;
+
+/// Streaming integrated loudness since the last reset: the same K-weighting, 400 ms blocks with
+/// 75 % overlap and the -70 / -10 LU gates as [`integrated_lufs`], without its allocation. Gated
+/// blocks go into a 0.05 LU histogram, so the gate is resolved to one bin and the memory is fixed.
+pub struct IntegratedMeter {
+    k_l: [Biquad; 2],
+    k_r: [Biquad; 2],
+    hop: usize,
+    hop_count: usize,
+    hop_sum: f64,
+    subblocks: [f64; 4],
+    subblock_head: usize,
+    subblock_filled: usize,
+    /// Per bin: summed block mean square and block count.
+    energy: [f64; HIST_BINS],
+    count: [u32; HIST_BINS],
+}
+
+impl IntegratedMeter {
+    pub fn new(sample_rate: f32) -> Self {
+        let mut this = Self {
+            k_l: [Biquad::identity(); 2],
+            k_r: [Biquad::identity(); 2],
+            hop: 4_800,
+            hop_count: 0,
+            hop_sum: 0.0,
+            subblocks: [0.0; 4],
+            subblock_head: 0,
+            subblock_filled: 0,
+            energy: [0.0; HIST_BINS],
+            count: [0; HIST_BINS],
+        };
+        this.prepare(sample_rate);
+        this
+    }
+
+    pub fn prepare(&mut self, sample_rate: f32) {
+        let sr = sample_rate.max(1.0);
+        let (shelf, hp) = (k_shelf(sr), k_highpass(sr));
+        for chain in [&mut self.k_l, &mut self.k_r] {
+            chain[0].set(shelf);
+            chain[1].set(hp);
+        }
+        self.hop = ((sr * 0.1) as usize).max(1);
+        self.reset();
+    }
+
+    pub fn reset(&mut self) {
+        for b in self.k_l.iter_mut().chain(self.k_r.iter_mut()) {
+            b.reset();
+        }
+        self.hop_count = 0;
+        self.hop_sum = 0.0;
+        self.subblocks = [0.0; 4];
+        self.subblock_head = 0;
+        self.subblock_filled = 0;
+        self.energy = [0.0; HIST_BINS];
+        self.count = [0; HIST_BINS];
+    }
+
+    /// Feed one stereo sample. `l`/`r` must already be finite.
+    #[inline]
+    pub fn process_sample(&mut self, l: f32, r: f32) {
+        let shelf_l = self.k_l[0].process(l);
+        let kl = self.k_l[1].process(shelf_l);
+        let shelf_r = self.k_r[0].process(r);
+        let kr = self.k_r[1].process(shelf_r);
+        self.hop_sum += 0.5 * (kl * kl + kr * kr) as f64;
+        self.hop_count += 1;
+        if self.hop_count < self.hop {
+            return;
+        }
+        self.subblocks[self.subblock_head] = self.hop_sum / self.hop as f64;
+        self.subblock_head = (self.subblock_head + 1) & 3;
+        self.subblock_filled = (self.subblock_filled + 1).min(4);
+        (self.hop_sum, self.hop_count) = (0.0, 0);
+        if self.subblock_filled < 4 {
+            return;
+        }
+        let block = self.subblocks.iter().sum::<f64>() / 4.0;
+        let db = lu(block as f32);
+        if db > ABSOLUTE_GATE_LUFS {
+            let bin = (((db - ABSOLUTE_GATE_LUFS) / HIST_BIN_LU) as usize).min(HIST_BINS - 1);
+            self.energy[bin] += block;
+            self.count[bin] += 1;
+        }
+    }
+
+    /// Integrated LUFS-like dB since the last reset; -70 before the first gated block.
+    pub fn loudness_db(&self) -> f32 {
+        let gated_mean = |from: usize| {
+            let (mut e, mut n) = (0.0f64, 0u64);
+            for bin in from..HIST_BINS {
+                e += self.energy[bin];
+                n += self.count[bin] as u64;
+            }
+            (n > 0).then(|| (e / n as f64) as f32)
+        };
+        let Some(ungated) = gated_mean(0) else {
+            return ABSOLUTE_GATE_LUFS;
+        };
+        let threshold = lu(ungated) - RELATIVE_GATE_LU;
+        // A bin counts when its centre is above the relative gate.
+        let from = ((threshold - ABSOLUTE_GATE_LUFS) / HIST_BIN_LU - 0.5).ceil().max(0.0) as usize;
+        gated_mean(from.min(HIST_BINS)).map_or(ABSOLUTE_GATE_LUFS, lu)
+    }
+}
+
 /// Integrated, gated loudness of a whole stereo signal: the [`Analyzer`]'s K-weighting and channel
 /// averaging, 400 ms blocks with 75 % overlap, -70 LUFS / -10 LU gates, over the whole signal
 /// instead of the analyzer's last 51.2 s. Offline only: it allocates.
@@ -515,6 +626,28 @@ mod tests {
             (s, s)
         });
         a.snapshot().loudness_db
+    }
+
+    #[test]
+    fn streaming_integrated_loudness_matches_the_offline_meter() {
+        // A quiet intro, a loud body and a near-silent tail exercise both gates.
+        let frames: Vec<[f32; 2]> = (0..48_000 * 20)
+            .map(|i| {
+                let t = i as f32 / 48_000.0;
+                let amp = if t < 4.0 { 0.02 } else if t < 16.0 { 0.3 } else { 0.001 };
+                let s = amp * (TAU * 220.0 * t).sin() + 0.5 * amp * (TAU * 3_100.0 * t).sin();
+                [s, 0.8 * s]
+            })
+            .collect();
+        let mut meter = IntegratedMeter::new(48_000.0);
+        assert_eq!(meter.loudness_db(), ABSOLUTE_GATE_LUFS);
+        for f in &frames {
+            meter.process_sample(f[0], f[1]);
+        }
+        let (stream, offline) = (meter.loudness_db(), integrated_lufs(&frames, 48_000.0));
+        assert!((stream - offline).abs() < 0.1, "{stream} vs {offline}");
+        meter.reset();
+        assert_eq!(meter.loudness_db(), ABSOLUTE_GATE_LUFS);
     }
 
     #[test]
