@@ -50,11 +50,12 @@ pub(crate) fn create(
 ) -> Option<Box<dyn Editor>> {
     create_egui_editor(
         params.editor_state.clone(),
-        (Spectrum::new(), Vectorscope::new(), Meters::new()),
+        (Spectrum::new(), Spectrum::new(), Vectorscope::new(), Meters::new()),
         |ctx, _| style(ctx),
-        move |ctx, setter, (spectrum, scope, meters)| {
+        move |ctx, setter, (spectrum, spec_in, scope, meters)| {
             let dt = ctx.input(|i| i.stable_dt);
             spectrum.update(&telemetry, dt);
+            spec_in.update_input(&telemetry, dt);
             scope.update(&telemetry, dt);
             meters.step(
                 amp_db(load(&telemetry.peak_in)),
@@ -69,6 +70,7 @@ pub(crate) fn create(
                 &reference,
                 setter,
                 spectrum,
+                spec_in,
                 scope,
                 meters,
             );
@@ -95,13 +97,14 @@ fn frame(
     reference: &ReferenceTarget,
     setter: &ParamSetter<'_>,
     spec: &Spectrum,
+    spec_in: &Spectrum,
     scope: &Vectorscope,
     meters: &Meters,
 ) -> Rect {
     egui::CentralPanel::default()
         .frame(egui::Frame::default().fill(BG).inner_margin(12.0))
         .show(ctx, |ui| {
-            draw(ui, p, t, reference, setter, spec, scope, meters);
+            draw(ui, p, t, reference, setter, spec, spec_in, scope, meters);
             // The panel stretches min_rect over the whole window, so the cursor is the real bottom.
             Rect::from_min_max(
                 ui.min_rect().min,
@@ -642,6 +645,7 @@ fn eq_display(
     t: &Telemetry,
     setter: &ParamSetter<'_>,
     spec: &Spectrum,
+    spec_in: &Spectrum,
 ) {
     const DB_RANGE: f32 = 15.0;
     const POINTS: usize = 96;
@@ -700,6 +704,13 @@ fn eq_display(
     };
     let spec_pts = trace(&spec.db);
     let peak_pts = trace(&spec.peak);
+    // Pre-chain (input) spectrum drawn behind the processed one, dimmer, so the effect of the
+    // chain on the spectrum is visible at a glance.
+    let spec_in_pts = trace(&spec_in.db);
+    painter.add(egui::Shape::line(
+        spec_in_pts.clone(),
+        Stroke::new(1.0_f32, DIM.gamma_multiply(0.55)),
+    ));
     painter.add(spectrum_fill(&spec_pts, rect.bottom(), rect.height()));
 
     let mut wake = egui::Mesh::default();
@@ -1822,6 +1833,7 @@ fn draw(
     reference: &ReferenceTarget,
     setter: &ParamSetter<'_>,
     spec: &Spectrum,
+    spec_in: &Spectrum,
     scope: &Vectorscope,
     meters: &Meters,
 ) {
@@ -1920,7 +1932,7 @@ fn draw(
                 let eq_w = (ui.available_width() - ANALYZER_H - ui.spacing().item_spacing.x).max(120.0);
                 ui.vertical(|ui| {
                     ui.set_width(eq_w);
-                    eq_display(ui, p, t, setter, spec);
+                    eq_display(ui, p, t, setter, spec, spec_in);
                 });
                 vectorscope_display(ui, scope);
             });
@@ -2167,7 +2179,7 @@ mod tests {
         t
     }
 
-    fn content_rect(p: &NeuralMasterParams, t: &Telemetry, spec: &Spectrum, scope: &Vectorscope) -> Rect {
+    fn content_rect(p: &NeuralMasterParams, t: &Telemetry, spec: &Spectrum, spec_in: &Spectrum, scope: &Vectorscope) -> Rect {
         let (w, h) = p.editor_state.size();
         let ctx = egui::Context::default();
         style(&ctx);
@@ -2182,7 +2194,7 @@ mod tests {
                 )),
                 ..Default::default()
             };
-            let _ = ctx.run(input, |ctx| content = frame(ctx, p, t, &ReferenceTarget::default(), &setter, spec, scope, &Meters::new()));
+            let _ = ctx.run(input, |ctx| content = frame(ctx, p, t, &ReferenceTarget::default(), &setter, spec, &Spectrum::new(), scope, &Meters::new()));
         }
         content
     }
@@ -2200,7 +2212,7 @@ mod tests {
     fn layout_fits_the_window() {
         let p = NeuralMasterParams::default();
         let (w, h) = p.editor_state.size();
-        let content = content_rect(&p, &demo_telemetry(), &Spectrum::new(), &Vectorscope::new());
+        let content = content_rect(&p, &demo_telemetry(), &Spectrum::new(), &Spectrum::new(), &Vectorscope::new());
         assert!(
             content.right() <= w as f32 - 12.0 + 0.5 && content.bottom() <= h as f32 - 12.0 + 0.5,
             "content {content:?} overflows {w}x{h}"
@@ -2228,7 +2240,7 @@ mod tests {
                 ..Default::default()
             };
             let _ = ctx.run(input, |ctx| {
-                frame(ctx, &p, &t, &ReferenceTarget::default(), &setter, &spec, &scope, &Meters::new());
+                frame(ctx, &p, &t, &ReferenceTarget::default(), &setter, &spec, &Spectrum::new(), &scope, &Meters::new());
             });
         };
         step(vec![]);

@@ -176,6 +176,10 @@ pub struct Telemetry {
     scope_l: [AtomicF32; SCOPE_LEN],
     scope_r: [AtomicF32; SCOPE_LEN],
     scope_pos: AtomicUsize,
+    /// Pre-chain (input) stereo samples for the input spectrum. One writer: the audio thread.
+    scope_in_l: [AtomicF32; SCOPE_LEN],
+    scope_in_r: [AtomicF32; SCOPE_LEN],
+    scope_in_pos: AtomicUsize,
     /// Short-term loudness history of the dry input and of the processed signal.
     hist_in: [AtomicF32; HIST_LEN],
     hist_out: [AtomicF32; HIST_LEN],
@@ -207,6 +211,9 @@ impl Default for Telemetry {
             scope_l: std::array::from_fn(|_| AtomicF32::new(0.0)),
             scope_r: std::array::from_fn(|_| AtomicF32::new(0.0)),
             scope_pos: AtomicUsize::new(0),
+            scope_in_l: std::array::from_fn(|_| AtomicF32::new(0.0)),
+            scope_in_r: std::array::from_fn(|_| AtomicF32::new(0.0)),
+            scope_in_pos: AtomicUsize::new(0),
             st_in: AtomicF32::new(-70.0),
             st_out: AtomicF32::new(-70.0),
             trim_dry_db: AtomicF32::new(0.0),
@@ -239,6 +246,27 @@ impl Telemetry {
         self.scope_l[pos & (SCOPE_LEN - 1)].store(l, Ordering::Relaxed);
         self.scope_r[pos & (SCOPE_LEN - 1)].store(r, Ordering::Relaxed);
         self.scope_pos.store(pos.wrapping_add(1), Ordering::Release);
+    }
+
+    /// Audio thread only: append one pre-chain (input) stereo sample to the input spectrum ring.
+    fn scope_push_in(&self, l: f32, r: f32) {
+        let pos = self.scope_in_pos.load(Ordering::Relaxed);
+        self.scope_in_l[pos & (SCOPE_LEN - 1)].store(l, Ordering::Relaxed);
+        self.scope_in_r[pos & (SCOPE_LEN - 1)].store(r, Ordering::Relaxed);
+        self.scope_in_pos.store(pos.wrapping_add(1), Ordering::Release);
+    }
+
+    /// GUI thread: the newest `l.len()` pre-chain stereo samples, oldest first.
+    fn scope_read_input_stereo(&self, l: &mut [f32], r: &mut [f32]) {
+        let start = self
+            .scope_in_pos
+            .load(Ordering::Acquire)
+            .wrapping_sub(l.len());
+        for (i, (ol, or)) in l.iter_mut().zip(r.iter_mut()).enumerate() {
+            let k = start.wrapping_add(i) & (SCOPE_LEN - 1);
+            *ol = self.scope_in_l[k].load(Ordering::Relaxed);
+            *or = self.scope_in_r[k].load(Ordering::Relaxed);
+        }
     }
 
     /// GUI thread: the newest `l.len()` stereo samples, oldest first. `r` must be as long.
@@ -755,6 +783,7 @@ impl Plugin for NeuralMaster {
             // The true peak is never below the sample peak, which also covers the dry path in bypass.
             self.true_peak = self.true_peak.max(self.chain.true_peak() * gain_wet * mix).max(out_peak);
             if editor_open {
+                self.telemetry.scope_push_in(l, r);
                 self.telemetry.scope_push(left[i], right[i]);
             }
         }

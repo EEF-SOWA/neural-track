@@ -72,6 +72,16 @@ impl Spectrum {
         self.analyze(t.sample_rate.load(Ordering::Relaxed), dt);
     }
 
+    /// Same as [`Self::update`] but reads the pre-chain (input) ring, so the input spectrum can
+    /// be drawn behind the processed one.
+    pub(crate) fn update_input(&mut self, t: &Telemetry, dt: f32) {
+        t.scope_read_input_stereo(&mut self.samples, &mut self.right);
+        for (m, r) in self.samples.iter_mut().zip(&self.right) {
+            *m = 0.5 * (*m + r);
+        }
+        self.analyze(t.sample_rate.load(Ordering::Relaxed), dt);
+    }
+
     fn analyze(&mut self, sample_rate: f32, dt: f32) {
         for (r, (s, w)) in self
             .re
