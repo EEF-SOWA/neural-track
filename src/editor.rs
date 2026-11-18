@@ -558,7 +558,7 @@ fn rotary_knob(
     setter: &ParamSetter<'_>,
 ) -> Rect {
     let active_col = if dimmed { DIM } else { accent };
-    let col_w = diameter.max(44.0);
+    let col_w = diameter.max(36.0);
     ui.allocate_ui_with_layout(vec2(col_w, diameter + 30.0), egui::Layout::top_down(egui::Align::Center), |ui| {
         ui.set_width(col_w);
         ui.spacing_mut().item_spacing.y = 2.0;
@@ -2177,7 +2177,7 @@ fn draw(
                 module(
                     &mut cols[0],
                     "EQUALIZER",
-                    "Three bands split at 200 Hz and 4 kHz. Drag curve nodes or turn knobs.",
+                    "Three bands split at 200 Hz and 4 kHz; drag curve nodes or turn knobs. DYN cuts 2, 4 and 8 kHz briefly when a moment is harsher than real masters get.",
                     CYAN,
                     &p.bypass_eq,
                     setter,
@@ -2185,15 +2185,18 @@ fn draw(
                         ui.set_min_height(MODULE_H);
                         let byp = p.bypass_eq.value();
                         ui.add_space(8.0);
-                        ui.columns(3, |kcols| {
+                        ui.columns(4, |kcols| {
                             kcols[0].vertical_centered(|ui| {
-                                rotary_knob(ui, "k-low", "LOW", &p.low_db, None, CYAN, true, 0.0, 44.0, byp, setter);
+                                rotary_knob(ui, "k-low", "LOW", &p.low_db, None, CYAN, true, 0.0, 36.0, byp, setter);
                             });
                             kcols[1].vertical_centered(|ui| {
-                                rotary_knob(ui, "k-mid", "MID", &p.mid_db, None, CYAN, true, 0.0, 44.0, byp, setter);
+                                rotary_knob(ui, "k-mid", "MID", &p.mid_db, None, CYAN, true, 0.0, 36.0, byp, setter);
                             });
                             kcols[2].vertical_centered(|ui| {
-                                rotary_knob(ui, "k-high", "HIGH", &p.high_db, None, CYAN, true, 0.0, 44.0, byp, setter);
+                                rotary_knob(ui, "k-high", "HIGH", &p.high_db, None, CYAN, true, 0.0, 36.0, byp, setter);
+                            });
+                            kcols[3].vertical_centered(|ui| {
+                                rotary_knob(ui, "k-dyn", "DYN", &p.dyn_tone, None, CYAN, false, 0.0, 36.0, byp, setter);
                             });
                         });
                     },

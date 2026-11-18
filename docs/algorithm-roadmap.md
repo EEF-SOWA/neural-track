@@ -390,6 +390,44 @@ that comes from the loop at strength 0.8, not from this stage. `profile`, every 
 (clip 0.5, multiband 0.5): chain 396 ns/sample, process path 435 ns/sample (was 336); three
 `powf` per sample are most of it.
 
+## Phase M2.3: dynamic tone bands (built 2026-11-19)
+
+- `dsp/src/dyntone.rs`: brief cuts at 2, 4 and 8 kHz on moments harsher than masters get
+  (sibilance, crashes, bright stabs). Order in `color()`: dynamic bands, multiband, glue, width.
+- The plan said the tone meter makes the detector free. It does not: the meter reads the input,
+  averages over 500 ms and is read every 200 ms, while de-essing needs milliseconds; and the
+  45 s tone target would fire on every hi-hat. The stage has its own detector: each band's share
+  of the broadband power on a 2 ms / 60 ms envelope. A full-band jump (a drop) leaves the shares
+  alone, so it is not cut (regression test).
+- Thresholds are the p99 of that same share over the SonicMaster masters
+  (`neural-master-train dyn-stats data/sonicmaster --max-seconds 45`, 143 songs), cut at 4:1,
+  at most 6 dB. A loaded reference does not move them yet (`shortcut:` in the code).
+
+| band | p50 | p90 | p95 | p99 (threshold) | p99.9 |
+|---|---|---|---|---|---|
+| 2 kHz | -12.4 | -7.3 | -6.3 | -4.4 | -2.9 |
+| 4 kHz | -15.5 | -9.0 | -7.9 | -5.6 | -2.0 |
+| 8 kHz | -19.4 | -11.5 | -9.4 | -5.3 | -2.7 |
+
+- The audio path is `x + Σ (g - 1) · BP(x)`: no coefficient recompute per sample, and exact
+  when nothing is over (a dull mix is bit-exact with the stage on). A share cannot pass 0 dB, so
+  the deepest cut is about 4 dB (8 kHz, 5.3 dB over at 4:1); a sibilant 7.5 kHz burst takes
+  more than 3 dB at 8 kHz and under 1 dB at 2 kHz.
+- New host param `dyn_tone` ("Dynamic EQ", 0..1, default 0), a DYN knob in EQUALIZER; EQ bypass
+  zeroes it. The assistant does not set it yet. At 0 the stage is skipped and the render is
+  byte-identical.
+- On six SonicMaster mixes at amount 1 (`render --dyn 1`) the mean cut is 0.00-0.14 dB per band:
+  it acts on rare moments, as the p99 thresholds intend. `profile`, every stage engaged:
+  chain 428 ns/sample, process path 464 ns/sample (was 437).
+
+## Phase M2.4: genre curves (deferred 2026-11-19)
+
+No local data pairs genre labels with audio. `data/dataset.csv` (MixCheck) has `musical_style`
+but no audio and only LOW/MEDIUM/HIGH tonal categories; the SonicMaster audio has no genre
+labels. `docs/dataset-research-2026-11.md` names AcousticBrainz (CC0 band energies) plus Discogs
+genres (CC0) as the usable source; that is a large download and a new offline script, left for
+a separate decision.
+
 ## Performance (measured 2026-11-18)
 
 `cargo run --release -p neural-master-train -- profile 10` measures the runtime path on synthetic

@@ -305,6 +305,9 @@ pub struct NeuralMasterParams {
     pub mid_db: FloatParam,
     #[id = "high"]
     pub high_db: FloatParam,
+    /// Brief 2-8 kHz cuts on moments harsher than masters get.
+    #[id = "dyn_tone"]
+    pub dyn_tone: FloatParam,
     #[id = "glue"]
     pub glue: FloatParam,
     /// Three-band compressor before the glue.
@@ -368,6 +371,9 @@ impl Default for NeuralMasterParams {
             low_db: db_param("Low shelf", -12.0, 12.0, 0.0),
             mid_db: db_param("Mid", -12.0, 12.0, 0.0),
             high_db: db_param("High shelf", -12.0, 12.0, 0.0),
+            dyn_tone: FloatParam::new("Dynamic EQ", 0.0, FloatRange::Linear { min: 0.0, max: 1.0 })
+                .with_value_to_string(formatters::v2s_f32_percentage(0))
+                .with_string_to_value(formatters::s2v_f32_percentage()),
             glue: FloatParam::new(
                 "Glue",
                 0.0,
@@ -459,6 +465,7 @@ impl NeuralMaster {
                 width: p.width.value(),
                 clip: p.clip.value(),
                 mb_amount: p.mb_amount.value(),
+                dyn_tone: p.dyn_tone.value(),
                 ..ChainParams::default()
             },
             ai_assist: p.ai_assist.value(),

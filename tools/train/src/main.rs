@@ -829,6 +829,8 @@ struct Rendered {
     clip: f32,
     /// Mean multiband gain reduction per band after the first 5 s (dB).
     mb_gr: [f32; 3],
+    /// Mean dynamic tone cut per band (2, 4, 8 kHz) after the first 5 s (dB).
+    dyn_cut: [f32; 3],
     unreachable_steps: usize,
 }
 
@@ -842,16 +844,17 @@ fn render_signal(
     strength: f32,
     ref_match: bool,
     mb_amount: f32,
+    dyn_tone: f32,
 ) -> Rendered {
     let mut engine = Engine::new(sr);
     let controls = Controls {
-        manual: ChainParams { mb_amount, ..ChainParams::default() },
+        manual: ChainParams { mb_amount, dyn_tone, ..ChainParams::default() },
         ai_strength: strength,
         target_lufs: target,
         ref_match,
         ..Controls::default()
     };
-    let (mut mb_sum, mut mb_n) = ([0.0f64; 3], 0usize);
+    let (mut mb_sum, mut dyn_sum, mut mb_n) = ([0.0f64; 3], [0.0f64; 3], 0usize);
     let settle = (sr * 5.0) as usize;
     let (mut lo, mut hi) = ([f32::MAX; N_SETTINGS], [f32::MIN; N_SETTINGS]);
     let (mut blo, mut bhi) = ([f32::MAX; N_BANDS], [f32::MIN; N_BANDS]);
@@ -865,6 +868,9 @@ fn render_signal(
         out.push([f.wet.0, f.wet.1]);
         if i >= settle {
             for (s, g) in mb_sum.iter_mut().zip(engine.chain.multiband_gains_db()) {
+                *s += g as f64;
+            }
+            for (s, g) in dyn_sum.iter_mut().zip(engine.chain.dyn_tone_cuts_db()) {
                 *s += g as f64;
             }
             mb_n += 1;
@@ -895,6 +901,7 @@ fn render_signal(
         trim: engine.target_trim,
         clip: engine.ai_clip,
         mb_gr: mb_sum.map(|s| (s / mb_n.max(1) as f64) as f32),
+        dyn_cut: dyn_sum.map(|s| (s / mb_n.max(1) as f64) as f32),
         unreachable_steps: unreachable,
     }
 }
@@ -904,11 +911,12 @@ fn peak_db(frames: &[[f32; 2]]) -> f32 {
     20.0 * (peak + 1e-9).log10()
 }
 
-/// `render [--target LUFS] [--strength 0..1] [--mb 0..1] [--out DIR] [mix.wav ...]`: one metrics row per
+/// `render [--target LUFS] [--strength 0..1] [--mb 0..1] [--dyn 0..1] [--out DIR] [mix.wav ...]`: one metrics row per
 /// signal. Without WAV paths it uses the built-in pink-noise set.
 fn render_command(args: &[String]) -> Result<(), String> {
     let (mut target, mut strength, mut out_dir, mut paths, mut ref_match, mut mb) =
         (-14.0f32, 0.8f32, None, vec![], true, 0.0f32);
+    let mut dyn_tone = 0.0f32;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let mut value = || it.next().ok_or(format!("{a} needs a value"));
@@ -917,6 +925,7 @@ fn render_command(args: &[String]) -> Result<(), String> {
             "--strength" => strength = value()?.parse().map_err(|_| "bad --strength")?,
             "--ref-match" => ref_match = value()?.parse().map_err(|_| "bad --ref-match")?,
             "--mb" => mb = value()?.parse().map_err(|_| "bad --mb")?,
+            "--dyn" => dyn_tone = value()?.parse().map_err(|_| "bad --dyn")?,
             "--out" => out_dir = Some(value()?.clone()),
             _ => paths.push(a.clone()),
         }
@@ -940,7 +949,7 @@ fn render_command(args: &[String]) -> Result<(), String> {
         "signal", "in", "out", "miss", "peak", "clamps", "dIn", "dEQ", "dOut", "trim", "OOR", "clip"
     );
     for (name, sr, frames) in &signals {
-        let r = render_signal(frames, *sr, target, strength, ref_match, mb);
+        let r = render_signal(frames, *sr, target, strength, ref_match, mb, dyn_tone);
         let (lin, lout) = (integrated_lufs(frames, *sr), integrated_lufs(&r.out, *sr));
         let w = r.wander;
         println!(
@@ -961,6 +970,10 @@ fn render_command(args: &[String]) -> Result<(), String> {
         if mb > 0.0 {
             let g = r.mb_gr;
             println!("    multiband mean GR low {:.2} / mid {:.2} / high {:.2} dB", g[0], g[1], g[2]);
+        }
+        if dyn_tone > 0.0 {
+            let c = r.dyn_cut;
+            println!("    dynamic tone mean cut 2k {:.2} / 4k {:.2} / 8k {:.2} dB", c[0], c[1], c[2]);
         }
         if let Some(dir) = &out_dir {
             let file = std::path::Path::new(name).file_stem().map_or(name.clone(), |s| s.to_string_lossy().into());
@@ -1511,6 +1524,63 @@ fn diagnose_stats_command(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// `dyn-stats <dir> [--max-seconds N]`: how bright the brightest moments of the masters in `dir`
+/// get. Runs the dynamic tone stage's own detector and prints percentiles of each band's fast
+/// share of the broadband power; `dyntone::THRESHOLD_DB` is the p99 row.
+fn dyn_stats_command(args: &[String]) -> Result<(), String> {
+    use neural_master_dsp::dyntone::DynTone;
+    let Some(dir) = args.first() else {
+        return Err("usage: neural-master-train dyn-stats <dir> [--max-seconds N]".into());
+    };
+    let max_seconds: f32 = match args.get(1).map(String::as_str) {
+        None => 60.0,
+        Some("--max-seconds") => args.get(2).and_then(|s| s.parse().ok()).ok_or("--max-seconds needs a number")?,
+        Some(other) => return Err(format!("unknown argument {other:?}")),
+    };
+    // 0.1 dB bins from -80 to +5 dB, pooled over every song.
+    const BINS: usize = 850;
+    let mut hist = [[0u64; BINS]; 3];
+    let (mut songs, mut last_group) = (0usize, String::new());
+    for (group, path) in &wav_groups(dir)? {
+        if *group == last_group {
+            continue;
+        }
+        last_group = group.clone();
+        let wav = read_wav(path)?;
+        let frames = stereo_frames(&wav);
+        let limit = ((wav.sample_rate * max_seconds) as usize).min(frames.len());
+        let mut d = DynTone::new(wav.sample_rate);
+        for (i, f) in frames.iter().take(limit).enumerate() {
+            let Some(shares) = d.measure(f[0], f[1]) else { continue };
+            if i % 8 != 0 {
+                continue;
+            }
+            for (h, db) in hist.iter_mut().zip(shares) {
+                h[((db + 80.0) * 10.0).clamp(0.0, (BINS - 1) as f32) as usize] += 1;
+            }
+        }
+        songs += 1;
+    }
+    println!("{songs} songs, first {max_seconds:.0} s each");
+    println!("band,p50,p90,p95,p99,p99.9");
+    for (k, h) in hist.iter().enumerate() {
+        let total: u64 = h.iter().sum();
+        let at = |q: f64| {
+            let (mut acc, want) = (0u64, (total as f64 * q) as u64);
+            for (b, n) in h.iter().enumerate() {
+                acc += n;
+                if acc >= want {
+                    return b as f32 / 10.0 - 80.0;
+                }
+            }
+            5.0
+        };
+        let hz = neural_master_dsp::tone::CENTERS[neural_master_dsp::dyntone::BANDS[k]];
+        println!("{hz:.0} Hz,{:.1},{:.1},{:.1},{:.1},{:.1}", at(0.5), at(0.9), at(0.95), at(0.99), at(0.999));
+    }
+    Ok(())
+}
+
 /// `tone-target <dir> [--max-seconds N]`: median ten-band shape of every master in `dir`.
 ///
 /// Files are grouped by song id so the three degraded variants of one SonicMaster track count
@@ -1748,7 +1818,7 @@ fn group_key(stem: &str) -> String {
 type StageFn<'a> = Box<dyn FnMut(&(f32, f32)) + 'a>;
 
 /// Per-stage cost of the runtime path on synthetic stereo material. The chain is measured with
-/// every stage engaged (EQ, ten tone bells, multiband, glue, width, clipper, limiter), which is the worst case.
+/// every stage engaged (EQ, ten tone bells, dynamic bands, multiband, glue, width, clipper, limiter), which is the worst case.
 fn profile_command(args: &[String]) -> Result<(), String> {
     use std::time::Instant;
     let seconds: f32 = args
@@ -1810,6 +1880,7 @@ fn profile_command(args: &[String]) -> Result<(), String> {
         width: 1.2,
         clip: 0.5,
         mb_amount: 0.5,
+        dyn_tone: 0.5,
     };
 
     let mut chain = MasteringChain::new(sr);
@@ -1910,6 +1981,13 @@ fn main() {
             process::exit(2);
         }
         if let Err(e) = stats_command(&args[1]) {
+            eprintln!("error: {e}");
+            process::exit(1);
+        }
+        return;
+    }
+    if args.first().map(String::as_str) == Some("dyn-stats") {
+        if let Err(e) = dyn_stats_command(&args[1..]) {
             eprintln!("error: {e}");
             process::exit(1);
         }
@@ -2158,7 +2236,7 @@ mod tests {
     #[test]
     fn render_at_zero_strength_is_a_wire_and_measures_the_whole_signal() {
         let (name, frames) = synthetic_set().swap_remove(1); // steady pink, x0.3
-        let r = render_signal(&frames, 48_000.0, -14.0, 0.0, false, 0.0);
+        let r = render_signal(&frames, 48_000.0, -14.0, 0.0, false, 0.0, 0.0);
         let lag = neural_master_dsp::LATENCY_SAMPLES;
         assert!(r.out[..lag].iter().all(|f| *f == [0.0, 0.0]));
         assert!(

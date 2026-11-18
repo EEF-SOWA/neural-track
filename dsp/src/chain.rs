@@ -15,6 +15,7 @@
 //! via `InitContext::set_latency_samples`.
 
 use crate::clip::Clipper;
+use crate::dyntone::DynTone;
 use crate::multiband::Multiband;
 use crate::tone::{CENTERS, N_BANDS};
 use std::f32::consts::{PI, TAU};
@@ -285,6 +286,8 @@ pub struct ChainParams {
     pub clip: f32,
     /// Three-band compressor before the glue, 0 (off) to 1.
     pub mb_amount: f32,
+    /// Brief 2-8 kHz cuts on moments harsher than masters, 0 (off) to 1.
+    pub dyn_tone: f32,
 }
 
 impl Default for ChainParams {
@@ -301,6 +304,7 @@ impl Default for ChainParams {
             width: 1.0,
             clip: 0.0,
             mb_amount: 0.0,
+            dyn_tone: 0.0,
         }
     }
 }
@@ -319,6 +323,7 @@ impl ChainParams {
             && (self.width - 1.0).abs() < 1e-4
             && self.clip.abs() < 1e-4
             && self.mb_amount.abs() < 1e-4
+            && self.dyn_tone.abs() < 1e-4
     }
 }
 
@@ -455,6 +460,7 @@ pub struct MasteringChain {
     clamps: u64,
     clipper: Clipper,
     multiband: Multiband,
+    dyn_tone: DynTone,
 }
 
 impl Default for MasteringChain {
@@ -526,6 +532,7 @@ impl MasteringChain {
             clamps: 0,
             clipper: Clipper::new(),
             multiband: Multiband::new(sample_rate),
+            dyn_tone: DynTone::new(sample_rate),
         };
         this.prepare(sample_rate);
         this
@@ -560,6 +567,7 @@ impl MasteringChain {
         self.a_slow_release = 1.0 - (-1.0 / (0.250 * sr)).exp();
         self.tp_coeffs = interpolation_coeffs();
         self.multiband.prepare(sr);
+        self.dyn_tone.prepare(sr);
         self.last_db = [f32::NAN; 6];
         self.refresh_gains();
         self.reset();
@@ -589,6 +597,7 @@ impl MasteringChain {
         self.lim_gain = 1.0;
         self.clipper.reset();
         self.multiband.reset();
+        self.dyn_tone.reset();
         self.refresh_gains();
     }
 
@@ -606,6 +615,7 @@ impl MasteringChain {
             width: p.width.clamp(0.0, 2.0),
             clip: p.clip.clamp(0.0, 1.0),
             mb_amount: p.mb_amount.clamp(0.0, 1.0),
+            dyn_tone: p.dyn_tone.clamp(0.0, 1.0),
         };
         // Called once per buffer with the same values most of the time; a no-op must not force
         // the smoothing loop back on.
@@ -642,6 +652,11 @@ impl MasteringChain {
     /// Limiter gain applied to the last sample (1.0 = no reduction).
     pub fn limiter_gain(&self) -> f32 {
         self.lim_gain
+    }
+
+    /// The dynamic tone bands' cuts in dB, 2 kHz first.
+    pub fn dyn_tone_cuts_db(&self) -> [f32; 3] {
+        self.dyn_tone.cuts_db()
     }
 
     /// The multiband's per-band gain reduction in dB, low to high.
@@ -751,6 +766,7 @@ impl MasteringChain {
             c.width += self.a_slow * (t.width - c.width);
             c.clip += self.a_slow * (t.clip - c.clip);
             c.mb_amount += self.a_slow * (t.mb_amount - c.mb_amount);
+            c.dyn_tone += self.a_slow * (t.dyn_tone - c.dyn_tone);
             // The tone-target bands move every analysis step, so smooth them like the knobs.
             for (band, target_band) in c.bands.iter_mut().zip(t.bands) {
                 *band += self.a_smooth * (target_band - *band);
@@ -765,6 +781,7 @@ impl MasteringChain {
                 && (t.width - c.width).abs() < SETTLE_DB
                 && (t.clip - c.clip).abs() < SETTLE_DB
                 && (t.mb_amount - c.mb_amount).abs() < SETTLE_DB
+                && (t.dyn_tone - c.dyn_tone).abs() < SETTLE_DB
                 && c.bands.iter().zip(t.bands).all(|(a, b)| (b - a).abs() < SETTLE_DB);
             if near {
                 *c = t;
@@ -842,10 +859,11 @@ impl MasteringChain {
         (l, r)
     }
 
-    /// Steps 3-5: multiband and glue compressor, width and output gain.
+    /// Steps 3-5: dynamic tone bands, multiband and glue compressor, width and output gain.
     #[inline]
     fn color(&mut self, eq_l: f32, eq_r: f32) -> (f32, f32) {
-        // 3. Multiband: an exact pass-through at amount 0.
+        // 3. Dynamic tone bands, then the multiband: both exact pass-throughs at amount 0.
+        let (eq_l, eq_r) = self.dyn_tone.process(eq_l, eq_r, self.cur.dyn_tone);
         let (mut out_l, mut out_r) = self.multiband.process(eq_l, eq_r, self.cur.mb_amount);
 
         // 4. Glue compressor: 100 Hz sidechain, stereo-linked 10 ms RMS, soft knee, threshold
@@ -987,6 +1005,7 @@ mod tests {
                 width: 1.8,
                 clip: 1.0,
                 mb_amount: 1.0,
+                dyn_tone: 1.0,
                 ..ChainParams::default()
             };
             engaged(&mut c, p);
