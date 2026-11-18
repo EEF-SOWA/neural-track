@@ -32,6 +32,9 @@ const GLUE_KNEE_DB: f32 = 6.0;
 const GLUE_MAKEUP: f32 = 0.5;
 /// Required gain is aimed 0.001 dB under the ceiling so rounding never reaches the clamp.
 const LIM_MARGIN: f32 = 0.999_885;
+/// Once every smoothed parameter is this close to its target the smoothing loop is skipped and
+/// the values are snapped, which is inaudible and saves the per-sample work in steady state.
+const SETTLE_DB: f32 = 1e-4;
 
 fn flush(v: f32) -> f32 {
     if v.abs() < 1e-30 {
@@ -307,6 +310,55 @@ impl ChainParams {
     }
 }
 
+/// Sliding minimum over the last `MIN_W` values, amortised O(1) per push.
+///
+/// Values live in a ring; a monotonic deque of absolute sample positions holds candidates with
+/// strictly increasing values, so the front is always the window minimum. A full scan over the
+/// window cost about 100 compares per sample.
+struct SlidingMin {
+    ring: [f32; MIN_W],
+    deque: [u64; MIN_W],
+    head: usize,
+    len: usize,
+    pos: u64,
+}
+
+impl SlidingMin {
+    const fn new() -> Self {
+        Self { ring: [1.0; MIN_W], deque: [0; MIN_W], head: 0, len: 0, pos: 0 }
+    }
+
+    fn reset(&mut self) {
+        *self = Self::new();
+    }
+
+    #[inline]
+    fn push(&mut self, v: f32) -> f32 {
+        let pos = self.pos;
+        // Drop entries that have left the window `(pos - MIN_W, pos]`.
+        while self.len > 0 && self.deque[self.head] + MIN_W as u64 <= pos {
+            self.head = (self.head + 1) % MIN_W;
+            self.len -= 1;
+        }
+        // Drop entries at the back that the new value makes redundant.
+        while self.len > 0 {
+            let back = (self.head + self.len - 1) % MIN_W;
+            let back_slot = (self.deque[back] % MIN_W as u64) as usize;
+            if self.ring[back_slot] >= v {
+                self.len -= 1;
+            } else {
+                break;
+            }
+        }
+        let slot = (self.head + self.len) % MIN_W;
+        self.ring[(pos % MIN_W as u64) as usize] = v;
+        self.deque[slot] = pos;
+        self.len += 1;
+        self.pos = pos + 1;
+        self.ring[(self.deque[self.head] % MIN_W as u64) as usize]
+    }
+}
+
 pub struct MasteringChain {
     sample_rate: f32,
     /// 30 ms parameter smoothing, 120 ms for glue/width.
@@ -332,6 +384,9 @@ pub struct MasteringChain {
 
     target: ChainParams,
     cur: ChainParams,
+    /// True once every smoothed value sits within `SETTLE_DB` of its target, so the per-sample
+    /// smoothing and coefficient refresh can be skipped until a target moves.
+    settled: bool,
 
     g_in: f32,
     g_out: f32,
@@ -375,8 +430,8 @@ pub struct MasteringChain {
     a_lim_fast: f32,
     a_slow_attack: f32,
     a_slow_release: f32,
-    min_ring: [f32; MIN_W],
-    min_idx: usize,
+    /// Sliding minimum over the lookahead, amortised O(1) per sample.
+    min: SlidingMin,
     avg_ring: [f32; AVG_W],
     avg_idx: usize,
     avg_sum: f64,
@@ -416,6 +471,7 @@ impl MasteringChain {
             a_corr: 0.0,
             target,
             cur: target,
+            settled: false,
             g_in: 1.0,
             g_out: 1.0,
             ceiling: db_to_gain(target.ceiling_db),
@@ -447,8 +503,7 @@ impl MasteringChain {
             a_lim_fast: 0.0,
             a_slow_attack: 0.0,
             a_slow_release: 0.0,
-            min_ring: [1.0; MIN_W],
-            min_idx: 0,
+            min: SlidingMin::new(),
             avg_ring: [1.0; AVG_W],
             avg_idx: 0,
             avg_sum: AVG_W as f64,
@@ -495,6 +550,7 @@ impl MasteringChain {
 
     pub fn reset(&mut self) {
         self.cur = self.target;
+        self.settled = false;
         self.eq_z = [[[0.0; 2]; 2]; 3];
         self.band_z = [[[0.0; 2]; 2]; N_BANDS];
         (self.corr_l, self.corr_r, self.corr_lr) = (0.0, 0.0, 0.0);
@@ -511,7 +567,7 @@ impl MasteringChain {
         self.tp_delay = [0.0; LOOKAHEAD_SAMPLES];
         self.tp_out = 0.0;
         (self.lim_fast, self.lim_slow, self.lim_hold) = (1.0, 1.0, 0);
-        (self.min_ring, self.min_idx) = ([1.0; MIN_W], 0);
+        self.min.reset();
         (self.avg_ring, self.avg_idx, self.avg_sum) = ([1.0; AVG_W], 0, AVG_W as f64);
         self.lim_gain = 1.0;
         self.refresh_gains();
@@ -519,7 +575,7 @@ impl MasteringChain {
 
     /// Set the (smoothed) target. Values are clamped to safe operating ranges.
     pub fn set_target(&mut self, p: ChainParams) {
-        self.target = ChainParams {
+        let next = ChainParams {
             input_db: p.input_db.clamp(-24.0, 24.0),
             low_db: p.low_db.clamp(-12.0, 12.0),
             mid_db: p.mid_db.clamp(-12.0, 12.0),
@@ -530,6 +586,12 @@ impl MasteringChain {
             glue: p.glue.clamp(0.0, 1.0),
             width: p.width.clamp(0.0, 2.0),
         };
+        // Called once per buffer with the same values most of the time; a no-op must not force
+        // the smoothing loop back on.
+        if next != self.target {
+            self.target = next;
+            self.settled = false;
+        }
     }
 
     /// Keep the limiter on at unity settings. The plugin sets this while the assistant is on, so
@@ -648,22 +710,38 @@ impl MasteringChain {
 
     #[inline]
     pub fn process(&mut self, l: f32, r: f32) -> (f32, f32) {
-        // 1. Smooth every parameter towards its target.
-        let t = self.target;
-        let c = &mut self.cur;
-        c.input_db += self.a_smooth * (t.input_db - c.input_db);
-        c.low_db += self.a_smooth * (t.low_db - c.low_db);
-        c.mid_db += self.a_smooth * (t.mid_db - c.mid_db);
-        c.high_db += self.a_smooth * (t.high_db - c.high_db);
-        c.output_db += self.a_smooth * (t.output_db - c.output_db);
-        c.ceiling_db += self.a_smooth * (t.ceiling_db - c.ceiling_db);
-        c.glue += self.a_slow * (t.glue - c.glue);
-        c.width += self.a_slow * (t.width - c.width);
-        // The tone-target bands move every analysis step, so smooth them like the knobs.
-        for (band, target_band) in c.bands.iter_mut().zip(t.bands) {
-            *band += self.a_smooth * (target_band - *band);
+        // 1. Smooth every parameter towards its target. In steady state the values sit on the
+        //    target, so the whole block is skipped until something moves.
+        if !self.settled {
+            let t = self.target;
+            let c = &mut self.cur;
+            c.input_db += self.a_smooth * (t.input_db - c.input_db);
+            c.low_db += self.a_smooth * (t.low_db - c.low_db);
+            c.mid_db += self.a_smooth * (t.mid_db - c.mid_db);
+            c.high_db += self.a_smooth * (t.high_db - c.high_db);
+            c.output_db += self.a_smooth * (t.output_db - c.output_db);
+            c.ceiling_db += self.a_smooth * (t.ceiling_db - c.ceiling_db);
+            c.glue += self.a_slow * (t.glue - c.glue);
+            c.width += self.a_slow * (t.width - c.width);
+            // The tone-target bands move every analysis step, so smooth them like the knobs.
+            for (band, target_band) in c.bands.iter_mut().zip(t.bands) {
+                *band += self.a_smooth * (target_band - *band);
+            }
+            let near = (t.input_db - c.input_db).abs() < SETTLE_DB
+                && (t.low_db - c.low_db).abs() < SETTLE_DB
+                && (t.mid_db - c.mid_db).abs() < SETTLE_DB
+                && (t.high_db - c.high_db).abs() < SETTLE_DB
+                && (t.output_db - c.output_db).abs() < SETTLE_DB
+                && (t.ceiling_db - c.ceiling_db).abs() < SETTLE_DB
+                && (t.glue - c.glue).abs() < SETTLE_DB
+                && (t.width - c.width).abs() < SETTLE_DB
+                && c.bands.iter().zip(t.bands).all(|(a, b)| (b - a).abs() < SETTLE_DB);
+            if near {
+                *c = t;
+                self.settled = true;
+            }
+            self.refresh_gains();
         }
-        self.refresh_gains();
 
         // 2. Input gain and EQ always run, so the filter state stays warm when the wire is
         //    selected and re-engaging does not click.
@@ -829,11 +907,8 @@ impl MasteringChain {
         let g = self.lim_fast.min(self.lim_slow);
 
         // Sliding minimum, then a moving average: the gain ramps down over the lookahead and is
-        // fully down when the peak arrives. shortcut: naive O(window) scan, about 100 compares
-        // per sample; switch to a monotonic deque if the lookahead grows.
-        self.min_ring[self.min_idx] = g;
-        self.min_idx = (self.min_idx + 1) % MIN_W;
-        let held = self.min_ring.iter().fold(1.0f32, |m, &v| m.min(v));
+        // fully down when the peak arrives.
+        let held = self.min.push(g);
         self.avg_sum += held as f64 - self.avg_ring[self.avg_idx] as f64;
         self.avg_ring[self.avg_idx] = held;
         self.avg_idx = (self.avg_idx + 1) % AVG_W;
@@ -1250,6 +1325,27 @@ mod tests {
                 (measured - expected).abs() < 0.5,
                 "{freq} Hz: measured {measured:.2} dB, response {expected:.2} dB"
             );
+        }
+    }
+
+    /// The deque must return the same minimum as a full scan over the last `MIN_W` values,
+    /// including across wraps and with repeated equal values.
+    #[test]
+    fn sliding_min_matches_a_full_scan() {
+        let mut min = SlidingMin::new();
+        let mut history: Vec<f32> = Vec::new();
+        let mut rng = 0x2545_f491u32;
+        for i in 0..10_000 {
+            rng ^= rng << 13;
+            rng ^= rng >> 17;
+            rng ^= rng << 5;
+            // Coarse values so equal neighbours happen often.
+            let v = ((rng >> 24) % 7) as f32 * 0.1;
+            history.push(v);
+            let got = min.push(v);
+            let start = history.len().saturating_sub(MIN_W);
+            let want = history[start..].iter().fold(1.0f32, |m, &x| m.min(x));
+            assert_eq!(got, want, "sample {i}");
         }
     }
 

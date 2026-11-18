@@ -294,6 +294,28 @@ per song, so the holdout leaked songs. Fixed before growing the model.
 - Done when the grouped holdout is reported and `synth` rows train without touching the
   SonicMaster labels.
 
+## Performance (measured 2026-11-18)
+
+`cargo run --release -p neural-master-train -- profile 10` measures the runtime path on synthetic
+stereo material, best of three passes, at 48 kHz:
+
+| Stage | ns/sample | Share of one core |
+|---|---|---|
+| chain, every stage engaged | 148 | 0.7 % |
+| analyzer | 14 | 0.1 % |
+| tone meter | 17 | 0.1 % |
+| combined (`process` path) | 183 | 0.9 % |
+
+- The chain is 80 % of the path. Removing the true-peak interpolator entirely saves about 8 ns
+  (5 %), so the limiter detector is not the cost; the 13 biquads (three manual + ten tone bells,
+  both channels) and the glue compressor's `log10`/`powf` dominate and are required for the sound.
+- The limiter's sliding minimum became a monotonic deque (amortised O(1) instead of a 97-sample
+  scan), and the parameter smoothing is skipped once every value settles within 1e-4 dB of its
+  target. Both are tested but measured within noise: the old scan was already vectorised well.
+  They are kept as insurance if the lookahead or the band count grows.
+- Headroom is large: the whole path is under 1 % of one core, so the remaining cost is not worth
+  trading against sound quality.
+
 ## Order and dependencies
 
 A → B → C → D are built. A → B → C first: about a week, and it fixes what users hear first (wrong loudness, moving tone).

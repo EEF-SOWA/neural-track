@@ -1683,6 +1683,103 @@ fn group_key(stem: &str) -> String {
     parts.join("_")
 }
 
+/// One measured stage: consumes a stereo sample.
+type StageFn<'a> = Box<dyn FnMut(&(f32, f32)) + 'a>;
+
+/// Per-stage cost of the runtime path on synthetic stereo material. The chain is measured with
+/// every stage engaged (EQ, ten tone bells, glue, width, limiter), which is the worst case.
+fn profile_command(args: &[String]) -> Result<(), String> {
+    use std::time::Instant;
+    let seconds: f32 = args
+        .first()
+        .map(|s| s.parse::<f32>())
+        .transpose()
+        .map_err(|_| "usage: neural-master-train profile [seconds]")?
+        .unwrap_or(10.0)
+        .clamp(0.1, 600.0);
+    let sr = 48_000.0f32;
+    let n = (seconds * sr) as usize;
+
+    // A repeatable stereo signal with content across the spectrum.
+    let mut rng = 0x2545_f491u32;
+    let mut noise = || {
+        rng ^= rng << 13;
+        rng ^= rng >> 17;
+        rng ^= rng << 5;
+        (rng as f32 / u32::MAX as f32) - 0.5
+    };
+    let signal: Vec<(f32, f32)> = (0..n)
+        .map(|i| {
+            let t = i as f32 / sr;
+            let tone = 0.2 * (std::f32::consts::TAU * 220.0 * t).sin()
+                + 0.1 * (std::f32::consts::TAU * 3_000.0 * t).sin();
+            (0.15 * noise() + tone, 0.15 * noise() + 0.8 * tone)
+        })
+        .collect();
+
+    let bench = |label: &str, mut run: StageFn<'_>| {
+        // One warm-up pass over a tenth of the signal so caches and branch predictors settle.
+        for s in signal.iter().take(n / 10) {
+            run(s);
+        }
+        // Three passes, best one: the machine is noisy and the minimum is the least polluted.
+        let mut best = f64::MAX;
+        for _ in 0..3 {
+            let start = Instant::now();
+            for s in &signal {
+                run(s);
+            }
+            best = best.min(start.elapsed().as_nanos() as f64 / n as f64);
+        }
+        println!(
+            "{label:<22} {best:>8.1} ns/sample  {:>6.1} % of one core",
+            best / 20_833.0 * 100.0
+        );
+    };
+
+    let params = ChainParams {
+        input_db: 3.0,
+        low_db: 2.0,
+        mid_db: -1.0,
+        high_db: 1.5,
+        bands: [0.5, -0.5, 1.0, -1.0, 0.5, 0.0, -0.5, 1.0, -1.0, 0.5],
+        output_db: -1.0,
+        ceiling_db: -1.0,
+        glue: 0.4,
+        width: 1.2,
+    };
+
+    let mut chain = MasteringChain::new(sr);
+    chain.set_target(params);
+    chain.set_always_limit(true);
+    bench("chain (all engaged)", Box::new(move |&(l, r)| {
+        chain.process(l, r);
+    }));
+
+    let mut analyzer = Analyzer::new(sr);
+    bench("analyzer", Box::new(move |&(l, r)| {
+        analyzer.process_sample(l, r);
+    }));
+
+    let mut tone = ToneMeter::new(sr);
+    bench("tone meter", Box::new(move |&(l, r)| {
+        tone.process(l, r);
+    }));
+
+    let mut chain = MasteringChain::new(sr);
+    chain.set_target(params);
+    chain.set_always_limit(true);
+    let mut analyzer = Analyzer::new(sr);
+    let mut tone = ToneMeter::new(sr);
+    bench("combined (process path)", Box::new(move |&(l, r)| {
+        analyzer.process_sample(l, r);
+        tone.process(l, r);
+        chain.process(l, r);
+    }));
+
+    Ok(())
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("features") {
@@ -1695,6 +1792,13 @@ fn main() {
             .and_then(|s| s.parse::<f32>().ok())
             .unwrap_or(-14.0);
         if let Err(e) = extract_features(&args[1], target) {
+            eprintln!("error: {e}");
+            process::exit(1);
+        }
+        return;
+    }
+    if args.first().map(String::as_str) == Some("profile") {
+        if let Err(e) = profile_command(&args[1..]) {
             eprintln!("error: {e}");
             process::exit(1);
         }

@@ -68,6 +68,7 @@ cargo run --release -p neural-master-train -- compare-set in/ out/ --out report.
 cargo run --release -p neural-master-train -- stats labels.csv    # rows, songs, split and leakage
 cargo run --release -p neural-master-train -- tone-target data/sonicmaster  # median master curve
 cargo run --release -p neural-master-train -- tone-match in/ --ref out/     # tone fit, band error before/after
+cargo run --release -p neural-master-train -- profile 10   # per-stage cost, ns/sample
 cargo run --release -p neural-master-train   # rewrites dsp/src/weights.rs + docs/model-report.md
 cargo test -p neural_master_dsp              # parity test: model vs teacher
 ```

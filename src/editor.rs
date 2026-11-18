@@ -2194,7 +2194,7 @@ mod tests {
                 )),
                 ..Default::default()
             };
-            let _ = ctx.run(input, |ctx| content = frame(ctx, p, t, &ReferenceTarget::default(), &setter, spec, &Spectrum::new(), scope, &Meters::new()));
+            let _ = ctx.run(input, |ctx| content = frame(ctx, p, t, &ReferenceTarget::default(), &setter, spec, spec_in, scope, &Meters::new()));
         }
         content
     }

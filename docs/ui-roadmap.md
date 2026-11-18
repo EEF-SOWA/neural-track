@@ -38,7 +38,9 @@ This was the biggest visual gap against Ozone.
   2048-point Hann FFT, 1/6-octave power averaging on a 128-point log grid, instant attack with a
   30 dB/s fall. Drawn behind the EQ curve on a fixed -90..-10 dBFS scale. The FFT is a small
   radix-2 in `src/spectrum.rs`, so there is no new dependency.
-- Not built: the pre-chain spectrum (a second ring).
+- Built 2026-11-18: the pre-chain spectrum — a second ring in `Telemetry` (`scope_in_*`), pushed
+  from the input samples, read by a second `Spectrum` (`update_input`) and drawn as a dim line
+  behind the processed trace, so the chain's effect on the spectrum is visible at a glance.
 - Tested: ring order and wrap-around, a bin-centred unit sine reads 0 dBFS with the exact Hann
   lobe shape, the peak lands within 1/6 octave of sines from 100 Hz to 15 kHz, and the fall rate.
   Levels of pure tones are not asserted: averaging lowers them towards the treble by design.
