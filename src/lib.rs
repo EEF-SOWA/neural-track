@@ -12,7 +12,7 @@ use neural_master_dsp::{
     diagnose::{diagnose, MAX_FINDINGS, MIN_INTERVALS},
     engine::{Controls, Engine},
     tone::N_BANDS,
-    ChainParams, LOOKAHEAD_SAMPLES,
+    ChainParams, LATENCY_SAMPLES,
 };
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -582,9 +582,9 @@ impl Plugin for NeuralMaster {
             Some((_, bands)) => self.reference.set(bands),
             None => self.reference.clear(),
         }
-        // Every path, the wire and bypass included, is delayed by the lookahead. Report it so the
-        // DAW can compensate.
-        context.set_latency_samples(LOOKAHEAD_SAMPLES as u32);
+        // Every path, the wire and bypass included, is delayed by the clipper and the lookahead.
+        // Report it so the DAW can compensate.
+        context.set_latency_samples(LATENCY_SAMPLES as u32);
         self.bypass_coeff = 1.0 - (-1.0 / (BYPASS_FADE_MS / 1000.0 * sr)).exp();
         true
     }

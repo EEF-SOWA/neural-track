@@ -14,6 +14,7 @@
 
 pub mod analysis;
 pub mod chain;
+pub mod clip;
 pub mod diagnose;
 pub mod engine;
 pub mod features;
@@ -25,7 +26,7 @@ pub mod weights;
 pub use analysis::{integrated_lufs, Analyzer, IntegratedMeter, LoudnessMeter};
 pub use chain::{
     band_response_db, bands_response_db, eq_response_db, ChainParams, MasteringChain,
-    LOOKAHEAD_SAMPLES,
+    LATENCY_SAMPLES, LOOKAHEAD_SAMPLES,
 };
 pub use features::{Features, Settings};
 pub use gain_match::{target_trim_step, GainMatch};

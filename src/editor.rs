@@ -2279,7 +2279,7 @@ fn draw(
 
     ui.add_space(3.0);
     ui.label(small(
-        "* BS.1770-style K-weighted gated loudness (not certified R128).  ** 4x Lanczos true-peak estimate; 2 ms lookahead reported to host.",
+        "* BS.1770-style K-weighted gated loudness (not certified R128).  ** 4x Lanczos true-peak estimate; 2.5 ms latency reported to host.",
         DIM,
     ));
     ui.label(small(

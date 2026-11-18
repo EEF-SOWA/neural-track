@@ -39,8 +39,10 @@ The output stage is a **true-peak lookahead limiter**: peaks are detected on a 4
 interpolated signal, and the audio is delayed 96 samples (2 ms at 48 kHz) while a gain envelope
 computed from the leading signal pulls it under the ceiling (hold and two-stage release, then a
 sliding minimum and a moving average over the lookahead, so the gain is down before the peak
-arrives; the hard clamp is only a backstop). Every path, including the unity wire and bypass, is
-delayed by the same 96 samples, and the plugin reports that latency via `set_latency_samples`.
+arrives; the hard clamp is only a backstop). In front of it sits an optional **soft clipper**
+(`clip`): only its residual is 4× oversampled, so below the knee it is an exact 24-sample delay.
+Every path, including the unity wire and bypass, is delayed by the same 120 samples (96 lookahead
++ 24 clipper), and the plugin reports that latency via `set_latency_samples`.
 While the assistant is on, the limiter runs even before the first suggestion.
 
 ## AI model
@@ -108,7 +110,7 @@ They go through the parameter setter, so the host sees the change and can undo o
 Input gain, EQ and output trim are left alone: the model and the level loop own those.
 
 With AI off and every control at its default the chain is a bit-exact wire, delayed by the
-96-sample lookahead (gain match is off by default). Enabling AI (the default) or moving any
+120-sample latency (gain match is off by default). Enabling AI (the default) or moving any
 control engages the processing — with REF on (the default), that includes the fitted tone curve,
 which is why an enabled assistant is not a wire even at strength 0. Bypass uses a 10 ms crossfade.
 
@@ -224,7 +226,7 @@ xtask/                   nice-plug bundler
 - The limiter detects inter-sample peaks with 4× oversampling, but that is a 4× approximation of a
   true infinite-resolution peak scan; overshoot above the ceiling is bounded, not zero, and no
   dBTP certification is implied.
-- Plugin latency is a constant 96 samples (2 ms at 48 kHz) and is reported to the host; changing
+- Plugin latency is a constant 120 samples (2.5 ms at 48 kHz) and is reported to the host; changing
   sample rate re-initialises the plugin, so the host re-reports the value.
 - Verify preset recall in your DAW before relying on it; only `clap-validator` has checked state.
 - Model quality is bounded by the synthetic teacher. Real training data is the main upgrade path —

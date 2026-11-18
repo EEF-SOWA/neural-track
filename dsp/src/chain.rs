@@ -14,11 +14,14 @@
 //! the unity wire included, is delayed by the same amount. Hosts must be told about that latency
 //! via `InitContext::set_latency_samples`.
 
+use crate::clip::Clipper;
 use crate::tone::{CENTERS, N_BANDS};
 use std::f32::consts::{PI, TAU};
 
 /// 2 ms at 48 kHz. Fixed so the host can be given a constant latency.
 pub const LOOKAHEAD_SAMPLES: usize = 96;
+/// Total delay of the chain, on every path: the clipper's resampling plus the limiter lookahead.
+pub const LATENCY_SAMPLES: usize = LOOKAHEAD_SAMPLES + crate::clip::CLIP_DELAY;
 const TP_TAPS: usize = 8;
 const TP_PHASES: usize = 3;
 /// The interpolator reports peaks up to this many samples behind the newest one.
@@ -277,6 +280,8 @@ pub struct ChainParams {
     pub ceiling_db: f32,
     pub glue: f32,
     pub width: f32,
+    /// Soft clipper before the limiter, 0 (off) to 1 (bends from 6 dB under the ceiling).
+    pub clip: f32,
 }
 
 impl Default for ChainParams {
@@ -291,6 +296,7 @@ impl Default for ChainParams {
             ceiling_db: -1.0,
             glue: 0.0,
             width: 1.0,
+            clip: 0.0,
         }
     }
 }
@@ -307,6 +313,7 @@ impl ChainParams {
             && self.output_db.abs() < 1e-4
             && self.glue.abs() < 1e-4
             && (self.width - 1.0).abs() < 1e-4
+            && self.clip.abs() < 1e-4
     }
 }
 
@@ -441,6 +448,7 @@ pub struct MasteringChain {
     always_limit: bool,
     /// Output samples the hard clamp had to change. Zero when the gain envelope did its job.
     clamps: u64,
+    clipper: Clipper,
 }
 
 impl Default for MasteringChain {
@@ -510,6 +518,7 @@ impl MasteringChain {
             lim_gain: 1.0,
             always_limit: false,
             clamps: 0,
+            clipper: Clipper::new(),
         };
         this.prepare(sample_rate);
         this
@@ -570,6 +579,7 @@ impl MasteringChain {
         self.min.reset();
         (self.avg_ring, self.avg_idx, self.avg_sum) = ([1.0; AVG_W], 0, AVG_W as f64);
         self.lim_gain = 1.0;
+        self.clipper.reset();
         self.refresh_gains();
     }
 
@@ -585,6 +595,7 @@ impl MasteringChain {
             ceiling_db: p.ceiling_db.clamp(-12.0, 0.0),
             glue: p.glue.clamp(0.0, 1.0),
             width: p.width.clamp(0.0, 2.0),
+            clip: p.clip.clamp(0.0, 1.0),
         };
         // Called once per buffer with the same values most of the time; a no-op must not force
         // the smoothing loop back on.
@@ -723,6 +734,7 @@ impl MasteringChain {
             c.ceiling_db += self.a_smooth * (t.ceiling_db - c.ceiling_db);
             c.glue += self.a_slow * (t.glue - c.glue);
             c.width += self.a_slow * (t.width - c.width);
+            c.clip += self.a_slow * (t.clip - c.clip);
             // The tone-target bands move every analysis step, so smooth them like the knobs.
             for (band, target_band) in c.bands.iter_mut().zip(t.bands) {
                 *band += self.a_smooth * (target_band - *band);
@@ -735,6 +747,7 @@ impl MasteringChain {
                 && (t.ceiling_db - c.ceiling_db).abs() < SETTLE_DB
                 && (t.glue - c.glue).abs() < SETTLE_DB
                 && (t.width - c.width).abs() < SETTLE_DB
+                && (t.clip - c.clip).abs() < SETTLE_DB
                 && c.bands.iter().zip(t.bands).all(|(a, b)| (b - a).abs() < SETTLE_DB);
             if near {
                 *c = t;
@@ -757,6 +770,11 @@ impl MasteringChain {
         } else {
             self.color(eq_l, eq_r)
         };
+        // Soft clipper. It runs on every path, so the reported latency never changes; at clip 0
+        // it is an exact delay. The threshold walks from 3 dB over the ceiling down to it.
+        let clip = self.cur.clip;
+        let threshold = (clip > 1e-4).then(|| self.ceiling * db_to_gain(3.0 * (1.0 - clip)));
+        let (out_l, out_r) = self.clipper.process(out_l, out_r, threshold);
 
         // 6. True-peak lookahead limiter. The detector also runs at unity, so re-engaging finds
         //    the delay line already measured.
@@ -881,7 +899,9 @@ impl MasteringChain {
     fn limiter_envelope(&mut self, l: f32, r: f32) -> f32 {
         let candidate = self.true_peak_candidate(l, r);
         self.tp_last = candidate;
-        let req = if candidate * LIM_MARGIN > self.ceiling {
+        // Trigger at the same level the gain aims for: a peak between ceiling * margin and
+        // ceiling / margin would otherwise pass untouched and reach the clamp.
+        let req = if candidate > self.ceiling * LIM_MARGIN {
             self.ceiling * LIM_MARGIN / candidate
         } else {
             1.0
@@ -948,6 +968,7 @@ mod tests {
                 bands: [3.0, -3.0, 3.0, -3.0, 3.0, -3.0, 3.0, -3.0, 3.0, -3.0],
                 glue: 0.8,
                 width: 1.8,
+                clip: 1.0,
                 ..ChainParams::default()
             };
             engaged(&mut c, p);
@@ -976,10 +997,10 @@ mod tests {
         for i in 0..2048 {
             let (l, r) = input(i);
             let (ol, or) = c.process(l, r);
-            let want = if i < LOOKAHEAD_SAMPLES {
+            let want = if i < LATENCY_SAMPLES {
                 (0.0, 0.0)
             } else {
-                input(i - LOOKAHEAD_SAMPLES)
+                input(i - LATENCY_SAMPLES)
             };
             assert_eq!((ol, or), want, "sample {i}");
         }
@@ -996,7 +1017,7 @@ mod tests {
             }
             let s = 0.5 * (TAU * 100.0 * i as f32 / 48_000.0).sin();
             let (l, _) = c.process(s, s);
-            if i > LOOKAHEAD_SAMPLES + 1 {
+            if i > LATENCY_SAMPLES + 1 {
                 assert!((l - prev).abs() < 0.01, "step {i}: {prev} -> {l}");
             }
             prev = l;
@@ -1020,12 +1041,19 @@ mod tests {
 
     #[test]
     fn hot_signal_stays_under_the_ceiling() {
+        for clip in [0.0, 1.0] {
+            hot_signal_case(clip);
+        }
+    }
+
+    fn hot_signal_case(clip: f32) {
         let mut c = MasteringChain::new(48_000.0);
         engaged(
             &mut c,
             ChainParams {
                 input_db: 6.0,
                 ceiling_db: -1.0,
+                clip,
                 ..ChainParams::default()
             },
         );
@@ -1111,8 +1139,15 @@ mod tests {
 
     /// Harmonic distortion of a sine limited by 6 dB, measured over 1 s after 1 s of settling.
     fn limited_sine_thd(freq: f32) -> f32 {
+        limited_sine(freq, 0.0).0
+    }
+
+    /// THD and mean limiter gain reduction (dB) of a sine 6 dB over the ceiling, with `clip`.
+    fn limited_sine(freq: f32, clip: f32) -> (f32, f32) {
         let mut c = MasteringChain::new(48_000.0);
         c.set_always_limit(true);
+        engaged(&mut c, ChainParams { clip, ..ChainParams::default() });
+        let mut gr_db = 0.0f64;
         let ceiling = db_to_gain(-1.0);
         let n = 48_000usize;
         let mut out = Vec::with_capacity(n);
@@ -1121,6 +1156,7 @@ mod tests {
             let (l, _) = c.process(s, s);
             if i >= n {
                 out.push(l as f64);
+                gr_db += 20.0 * (c.limiter_gain() as f64).log10();
             }
         }
         assert_eq!(c.clamp_count(), 0);
@@ -1130,7 +1166,24 @@ mod tests {
             (re + v * (w * i as f64).cos(), im + v * (w * i as f64).sin())
         });
         let fund = 2.0 * (re * re + im * im) / (n * n) as f64;
-        ((total - fund).max(0.0) / fund).sqrt() as f32
+        (((total - fund).max(0.0) / fund).sqrt() as f32, (gr_db / n as f64) as f32)
+    }
+
+    /// The clipper takes peak reduction off the limiter, and pays for it in distortion.
+    #[test]
+    fn the_clipper_takes_reduction_off_the_limiter() {
+        for freq in [100.0, 1000.0] {
+            let rows: Vec<(f32, f32, f32)> = [0.0, 0.5, 1.0]
+                .into_iter()
+                .map(|clip| {
+                    let (thd, gr) = limited_sine(freq, clip);
+                    println!("{freq} Hz clip {clip}: THD {:.2} %, limiter {gr:.2} dB", 100.0 * thd);
+                    (clip, thd, gr)
+                })
+                .collect();
+            assert!(rows[2].2 > rows[0].2 + 3.0, "{freq} Hz: {rows:?}");
+            assert!(rows.windows(2).all(|w| w[1].2 >= w[0].2 - 0.05), "{freq} Hz: {rows:?}");
+        }
     }
 
     /// The previous limiter (peak decay plus one 50 ms release) measured 0.56 % at 50 Hz and
@@ -1240,7 +1293,7 @@ mod tests {
             }
             let s = 1.5 * (TAU * 100.0 * i as f32 / 48_000.0).sin();
             let (l, _) = c.process(s, s);
-            if i > LOOKAHEAD_SAMPLES + 1 {
+            if i > LATENCY_SAMPLES + 1 {
                 assert!((l - prev).abs() < 0.05, "step {i}: {prev} -> {l}");
             }
             prev = l;
@@ -1396,7 +1449,7 @@ mod tests {
         // 30 ms smoothing needs ~10 time constants (300 ms) to settle. Skip the lookahead fill.
         for i in 0..16_384 {
             let (l, _) = c.process(0.1, 0.1);
-            if i > LOOKAHEAD_SAMPLES + 1 {
+            if i > LATENCY_SAMPLES + 1 {
                 assert!((l - prev).abs() < 0.02, "step {i}: {} -> {l}", prev);
             }
             prev = l;

@@ -1722,7 +1722,7 @@ fn group_key(stem: &str) -> String {
 type StageFn<'a> = Box<dyn FnMut(&(f32, f32)) + 'a>;
 
 /// Per-stage cost of the runtime path on synthetic stereo material. The chain is measured with
-/// every stage engaged (EQ, ten tone bells, glue, width, limiter), which is the worst case.
+/// every stage engaged (EQ, ten tone bells, glue, width, clipper, limiter), which is the worst case.
 fn profile_command(args: &[String]) -> Result<(), String> {
     use std::time::Instant;
     let seconds: f32 = args
@@ -1782,6 +1782,7 @@ fn profile_command(args: &[String]) -> Result<(), String> {
         ceiling_db: -1.0,
         glue: 0.4,
         width: 1.2,
+        clip: 0.5,
     };
 
     let mut chain = MasteringChain::new(sr);
@@ -2131,11 +2132,11 @@ mod tests {
     fn render_at_zero_strength_is_a_wire_and_measures_the_whole_signal() {
         let (name, frames) = synthetic_set().swap_remove(1); // steady pink, x0.3
         let r = render_signal(&frames, 48_000.0, -14.0, 0.0, false);
-        let lag = neural_master_dsp::LOOKAHEAD_SAMPLES;
+        let lag = neural_master_dsp::LATENCY_SAMPLES;
         assert!(r.out[..lag].iter().all(|f| *f == [0.0, 0.0]));
         assert!(
             r.out[lag..] == frames[..frames.len() - lag],
-            "{name}: neutral settings must pass audio through untouched, delayed by the lookahead"
+            "{name}: neutral settings must pass audio through untouched, delayed by the chain latency"
         );
         let lufs = integrated_lufs(&frames, 48_000.0);
         assert!((-31.0..-28.0).contains(&lufs), "{lufs}");

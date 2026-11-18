@@ -5,7 +5,7 @@ use crate::diagnose::{MixStats, MixSummary};
 use crate::features::N_FEATURES;
 use crate::{
     fit_band_gains, target_trim_step, Analyzer, IntegratedMeter, ChainParams, Features, GainMatch, MasteringChain,
-    Model, Settings, ToneMeter, ToneProfile, DEFAULT_TARGET_DB, LOOKAHEAD_SAMPLES, N_BANDS,
+    Model, Settings, ToneMeter, ToneProfile, DEFAULT_TARGET_DB, LATENCY_SAMPLES, N_BANDS,
 };
 
 pub const ANALYSIS_INTERVAL_MS: f32 = 200.0;
@@ -145,7 +145,7 @@ pub struct Engine {
     controls: Controls,
     learner: Learner,
     /// The dry path, delayed like the chain so bypass and its crossfade line up with the wet path.
-    dry_delay: [(f32, f32); LOOKAHEAD_SAMPLES],
+    dry_delay: [(f32, f32); LATENCY_SAMPLES],
     dry_idx: usize,
     analysis_interval: usize,
     samples_to_analysis: usize,
@@ -172,7 +172,7 @@ impl Engine {
             analyzer: Analyzer::new(sample_rate),
             controls: Controls::default(),
             learner: Learner::default(),
-            dry_delay: [(0.0, 0.0); LOOKAHEAD_SAMPLES],
+            dry_delay: [(0.0, 0.0); LATENCY_SAMPLES],
             dry_idx: 0,
             analysis_interval: 1,
             samples_to_analysis: 1,
@@ -208,7 +208,7 @@ impl Engine {
         self.mix.reset();
         self.out_lufs.reset();
         self.learner = Learner::default();
-        self.dry_delay = [(0.0, 0.0); LOOKAHEAD_SAMPLES];
+        self.dry_delay = [(0.0, 0.0); LATENCY_SAMPLES];
         self.dry_idx = 0;
         self.samples_to_analysis = self.analysis_interval;
     }
@@ -280,6 +280,7 @@ impl Engine {
             ceiling_db: manual.ceiling_db,
             glue: lerp(manual.glue, ai.glue, strength),
             width: lerp(manual.width, ai.width, strength),
+            clip: manual.clip,
         };
         if c.bypass_eq {
             (target.low_db, target.mid_db, target.high_db) = (0.0, 0.0, 0.0);
@@ -293,7 +294,7 @@ impl Engine {
         }
         if c.bypass_max {
             // A ceiling of 0 dBFS is the loosest the limiter allows.
-            (target.output_db, target.ceiling_db) = (0.0, 0.0);
+            (target.output_db, target.ceiling_db, target.clip) = (0.0, 0.0, 0.0);
         }
         // The target loop belongs to the assistant, so it is applied whenever the assistant is.
         if strength > 0.0 {
@@ -351,7 +352,7 @@ impl Engine {
         let wet = self.chain.process(l, r);
         self.out_lufs.process_sample(wet.0, wet.1);
         let dry = std::mem::replace(&mut self.dry_delay[self.dry_idx], (l, r));
-        self.dry_idx = (self.dry_idx + 1) % LOOKAHEAD_SAMPLES;
+        self.dry_idx = (self.dry_idx + 1) % LATENCY_SAMPLES;
         // Both paths are measured before any trim and before the bypass mix.
         let (gain_dry, gain_wet) = self.matcher.process(dry, wet, self.controls.gain_match);
         Frame { dry, wet, gain_dry, gain_wet, analysed }
@@ -392,7 +393,7 @@ mod tests {
         let mut e = engine(Controls { ai_assist: false, ..Controls::default() });
         for i in 0..2048 {
             let f = e.process(sine(i, 1.0), 0.0);
-            let want = if i < LOOKAHEAD_SAMPLES { 0.0 } else { sine(i - LOOKAHEAD_SAMPLES, 1.0) };
+            let want = if i < LATENCY_SAMPLES { 0.0 } else { sine(i - LATENCY_SAMPLES, 1.0) };
             assert_eq!((f.wet.0, f.dry.0), (want, want), "sample {i}");
         }
     }
