@@ -933,6 +933,42 @@ mod tests {
         )
     }
 
+    /// Every stage engaged at each host rate: output stays finite, under the ceiling, and silence
+    /// after loud input decays far below audibility. `cargo test` runs without FTZ, so the tail may
+    /// be subnormal here; the plugin flushes its output (`flush_subnormal`) and the wrapper sets FTZ.
+    #[test]
+    fn engaged_chain_is_finite_limited_and_goes_silent_at_every_rate() {
+        for sr in [44_100.0f32, 48_000.0, 96_000.0, 192_000.0] {
+            let mut c = MasteringChain::new(sr);
+            let p = ChainParams {
+                input_db: 12.0,
+                low_db: 6.0,
+                mid_db: -6.0,
+                high_db: 6.0,
+                bands: [3.0, -3.0, 3.0, -3.0, 3.0, -3.0, 3.0, -3.0, 3.0, -3.0],
+                glue: 0.8,
+                width: 1.8,
+                ..ChainParams::default()
+            };
+            engaged(&mut c, p);
+            let ceiling = 10f32.powf(p.ceiling_db / 20.0);
+            let n = sr as usize;
+            for i in 0..n {
+                let (l, r) = input(i);
+                let (ol, or) = c.process(l, r);
+                assert!(ol.is_finite() && or.is_finite(), "{sr} Hz sample {i}");
+                // 0.5 dB of slack: the true-peak detector is a 4x estimate, not a certification.
+                assert!(ol.abs().max(or.abs()) <= ceiling * 1.06, "{sr} Hz sample {i}: {ol} {or}");
+            }
+            let mut last = (1.0f32, 1.0f32);
+            for _ in 0..n * 3 {
+                last = c.process(0.0, 0.0);
+                assert!(last.0.is_finite() && last.1.is_finite(), "{sr} Hz tail");
+            }
+            assert!(last.0.abs().max(last.1.abs()) < 1e-20, "{sr} Hz tail still {last:?}");
+        }
+    }
+
     /// The wire carries the same latency as the processed path, so the reported latency holds.
     #[test]
     fn unity_is_bit_exact_after_the_lookahead() {
