@@ -81,6 +81,9 @@ impl NiceEguiApp for NeuralMasterEditor {
         let Some(gui_ctx) = self.gui_ctx.as_ref() else {
             return;
         };
+        // The meters, spectra and scope animate from audio-thread data, which egui cannot see change,
+        // so ask for the next frame every frame. nice-plug-egui paints only on request.
+        ui.ctx().request_repaint();
         let dt = ui.ctx().input(|i| i.stable_dt);
         self.spectrum.update(&self.telemetry, dt);
         self.spec_in.update_input(&self.telemetry, dt);
@@ -103,7 +106,31 @@ impl NiceEguiApp for NeuralMasterEditor {
             &self.scope,
             &self.meters,
         );
+        resize_corner(ui);
     }
+}
+
+const ZOOM_RANGE: (f32, f32) = (0.75, 2.0);
+
+/// Window zoom for a pointer `x` (in points at zoom `zoom`) dragged from the bottom-right corner.
+fn zoom_for_pointer(x: f32, zoom: f32) -> f32 {
+    // Steps of 1 % keep the host from resizing the window on every sub-pixel move.
+    ((x * zoom / SIZE.0 as f32) * 100.0).round().clamp(ZOOM_RANGE.0 * 100.0, ZOOM_RANGE.1 * 100.0) / 100.0
+}
+
+/// Drag handle in the bottom-right corner. The layout is fixed, so resizing scales the whole
+/// editor: egui-baseview resizes the window to `SIZE * zoom` when the zoom factor changes.
+fn resize_corner(ui: &mut Ui) {
+    let screen = ui.ctx().content_rect();
+    let rect = Rect::from_min_max(screen.max - vec2(18.0, 18.0), screen.max);
+    let resp = ui
+        .interact(rect, egui::Id::unique("resize-corner"), Sense::drag())
+        .on_hover_cursor(egui::CursorIcon::ResizeNwSe);
+    if let Some(pos) = resp.interact_pointer_pos().filter(|_| resp.dragged()) {
+        let zoom = ui.ctx().zoom_factor();
+        ui.ctx().set_zoom_factor(zoom_for_pointer(pos.x, zoom));
+    }
+    nice_plug_egui::resizable_window::paint_resize_corner(ui, &resp);
 }
 
 pub(crate) fn create(
@@ -2182,6 +2209,17 @@ mod tests {
             unimplemented!()
         }
         fn request_restart(&self) {}
+    }
+
+    #[test]
+    fn corner_drag_scales_the_window_within_limits() {
+        // Pointer at the corner of an unzoomed window keeps zoom 1.
+        assert_eq!(zoom_for_pointer(900.0, 1.0), 1.0);
+        // At zoom 1.5 the same physical spot is 600 points, so the zoom does not drift.
+        assert_eq!(zoom_for_pointer(600.0, 1.5), 1.0);
+        assert_eq!(zoom_for_pointer(1080.0, 1.0), 1.2);
+        assert_eq!(zoom_for_pointer(100.0, 1.0), ZOOM_RANGE.0);
+        assert_eq!(zoom_for_pointer(5000.0, 1.0), ZOOM_RANGE.1);
     }
 
     fn demo_telemetry() -> Telemetry {
