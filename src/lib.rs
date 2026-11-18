@@ -9,11 +9,12 @@
 use nice_plug::{editor::dpi::LogicalSize, prelude::*};
 use nice_plug_egui::{EguiEditor, EguiEditorState, RepaintNotifier};
 use neural_master_dsp::{
+    diagnose::{diagnose, MAX_FINDINGS, MIN_INTERVALS},
     engine::{Controls, Engine},
     tone::N_BANDS,
     ChainParams, LOOKAHEAD_SAMPLES,
 };
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 mod editor;
@@ -106,6 +107,15 @@ pub struct Telemetry {
     pub tone: [AtomicF32; N_BANDS],
     /// Fitted tone-target gains in dB, one per band — what the EQ stage is doing right now.
     pub eq_bands: [AtomicF32; N_BANDS],
+    /// Integrated loudness of the processed signal since playback started.
+    pub out_integrated: AtomicF32,
+    /// Mix check, worst first: `code << 8 | band` (0 = empty slot) and the measured value.
+    pub mix_codes: [AtomicU32; MAX_FINDINGS],
+    pub mix_values: [AtomicF32; MAX_FINDINGS],
+    /// 0..1 while the mix check is still listening, 1 once it reports.
+    pub mix_progress: AtomicF32,
+    /// Set by the editor to restart the mix check and the integrated meter.
+    pub mix_reset: AtomicBool,
     /// Post-chain stereo samples for the GUI spectrum and vectorscope. One writer: the audio thread.
     scope_l: [AtomicF32; SCOPE_LEN],
     scope_r: [AtomicF32; SCOPE_LEN],
@@ -157,6 +167,11 @@ impl Default for Telemetry {
             learn_progress: AtomicF32::new(-1.0),
             tone: std::array::from_fn(|_| AtomicF32::new(0.0)),
             eq_bands: std::array::from_fn(|_| AtomicF32::new(0.0)),
+            out_integrated: AtomicF32::new(-70.0),
+            mix_codes: std::array::from_fn(|_| AtomicU32::new(0)),
+            mix_values: std::array::from_fn(|_| AtomicF32::new(0.0)),
+            mix_progress: AtomicF32::new(0.0),
+            mix_reset: AtomicBool::new(false),
             hist_in: std::array::from_fn(|_| AtomicF32::new(-70.0)),
             hist_out: std::array::from_fn(|_| AtomicF32::new(-70.0)),
             hist_pos: AtomicUsize::new(0),
@@ -317,6 +332,9 @@ pub struct NeuralMasterParams {
     /// curve. Encoded by [`encode_reference`]; empty when no reference is loaded.
     #[persist = "reference"]
     pub reference: Arc<Mutex<String>>,
+    /// Editor zoom from the corner drag, so a reopened session keeps its window size.
+    #[persist = "editor-zoom"]
+    pub editor_zoom: Arc<Mutex<f32>>,
 }
 
 fn db_param(name: &'static str, min: f32, max: f32, default: f32) -> FloatParam {
@@ -360,6 +378,7 @@ impl Default for NeuralMasterParams {
             bypass_img: BoolParam::new("Imager Bypass", false),
             bypass_max: BoolParam::new("Maximizer Bypass", false),
             reference: Arc::new(Mutex::new(String::new())),
+            editor_zoom: Arc::new(Mutex::new(1.0)),
         }
     }
 }
@@ -378,6 +397,8 @@ pub struct NeuralMaster {
     peak_in: f32,
     peak_out: f32,
     true_peak: f32,
+    /// Transport state of the previous buffer; a start of playback restarts the mix check.
+    was_playing: bool,
 }
 
 impl Default for NeuralMaster {
@@ -394,6 +415,7 @@ impl Default for NeuralMaster {
             peak_in: 0.0,
             peak_out: 0.0,
             true_peak: 0.0,
+            was_playing: false,
         }
     }
 }
@@ -466,6 +488,15 @@ impl NeuralMaster {
         t.hist_push(dry_db, wet_db);
         t.set(&t.target_unreachable, if e.unreachable { 1.0 } else { 0.0 });
         t.set(&t.target_trim_db, e.target_trim);
+
+        t.set(&t.out_integrated, e.out_lufs.loudness_db());
+        t.set(&t.mix_progress, (e.mix.count() as f32 / MIN_INTERVALS as f32).min(1.0));
+        let findings = e.mix_summary().map(|m| diagnose(&m, e.unreachable)).unwrap_or_default();
+        for (k, f) in findings.iter().enumerate() {
+            let (code, value) = f.map_or((0, 0.0), |f| ((f.code as u32) << 8 | f.band as u32, f.value));
+            t.mix_codes[k].store(code, Ordering::Relaxed);
+            t.set(&t.mix_values[k], value);
+        }
     }
 }
 
@@ -564,6 +595,11 @@ impl Plugin for NeuralMaster {
         context: &mut impl ProcessContext<Self>,
     ) -> ProcessStatus {
         let sr = context.transport().sample_rate;
+        let playing = context.transport().playing;
+        if (playing && !self.was_playing) || self.telemetry.mix_reset.swap(false, Ordering::Relaxed) {
+            self.engine.reset_mix();
+        }
+        self.was_playing = playing;
         let controls = self.controls();
         self.engine.set_controls(&controls);
 
@@ -681,6 +717,31 @@ mod tests {
             .max_by(|a, b| db[*a].total_cmp(&db[*b]))
             .unwrap();
         assert_eq!(loudest, 5, "1 kHz belongs to the 1 kHz band: {db:?}");
+    }
+
+    /// A pure tone is nothing like a master, so after 10 s the mix check must report it, and a
+    /// reset from the editor must clear it.
+    #[test]
+    fn the_mix_check_reaches_telemetry_and_resets() {
+        let mut plugin = NeuralMaster::default();
+        plugin.engine.set_controls(&plugin.controls());
+        for i in 0..48_000 * 11 {
+            let s = sine(i, 0.2);
+            if plugin.engine.process(s, s).analysed {
+                plugin.publish_analysis();
+            }
+        }
+        let t = &plugin.telemetry;
+        assert_eq!(Telemetry::get(&t.mix_progress), 1.0);
+        let first = t.mix_codes[0].load(Ordering::Relaxed);
+        assert!(neural_master_dsp::diagnose::Code::from_u8((first >> 8) as u8).is_some(), "{first}");
+        assert!(Telemetry::get(&t.out_integrated) > -40.0);
+
+        plugin.engine.reset_mix();
+        plugin.engine.run_analysis();
+        plugin.publish_analysis();
+        assert!(Telemetry::get(&t.mix_progress) < 0.1);
+        assert_eq!(t.mix_codes[0].load(Ordering::Relaxed), 0);
     }
 
     /// `Controls::default()` is what `render` runs, so it has to be the plugin's default state.

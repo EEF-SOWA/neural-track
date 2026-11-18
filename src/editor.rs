@@ -2,6 +2,7 @@ use crate::meters::{self, Meters};
 use crate::spectrum::{self, Spectrum};
 use crate::vectorscope::{self, Vectorscope};
 use crate::{NeuralMasterParams, ReferenceTarget, Telemetry, HIST_LEN};
+use neural_master_dsp::diagnose::{Code, MAX_FINDINGS};
 use neural_master_dsp::tone::{CENTERS, N_BANDS};
 use neural_master_dsp::{
     bands_response_db, Analyzer, ToneMeter, DEFAULT_TARGET_DB,
@@ -37,7 +38,7 @@ const AMBER: Color32 = Color32::from_rgb(0xff, 0xb8, 0x4d);
 const YELLOW: Color32 = Color32::from_rgb(0xf7, 0xd1, 0x54);
 const CRIMSON: Color32 = Color32::from_rgb(0xff, 0x38, 0x64);
 
-const RAIL_W: f32 = 178.0;
+const RAIL_W: f32 = 196.0;
 const METER_H: f32 = 280.0;
 const MODULE_H: f32 = 112.0;
 const HIST_H: f32 = 60.0;
@@ -48,7 +49,7 @@ fn load(field: &AtomicF32) -> f32 {
 }
 
 /// Logical editor window size; fixed, so the layout tests check the real window.
-pub(crate) const SIZE: (f64, f64) = (900.0, 760.0);
+pub(crate) const SIZE: (f64, f64) = (1000.0, 800.0);
 
 pub struct NeuralMasterEditor {
     gui_ctx: Option<GuiContext>,
@@ -69,6 +70,10 @@ impl NiceEguiApp for NeuralMasterEditor {
         _frame: &mut nice_plug_egui::Frame,
     ) -> Result<(), nice_plug_egui::baseview::HandlerError> {
         style(&egui_ctx);
+        // egui-baseview resizes the window to match, as it does for a corner drag.
+        if let Ok(zoom) = self.params.editor_zoom.lock() {
+            egui_ctx.set_zoom_factor(zoom.clamp(ZOOM_RANGE.0, ZOOM_RANGE.1));
+        }
         self.gui_ctx = Some(nice_gui_ctx);
         Ok(())
     }
@@ -106,7 +111,7 @@ impl NiceEguiApp for NeuralMasterEditor {
             &self.scope,
             &self.meters,
         );
-        resize_corner(ui);
+        resize_corner(ui, &self.params);
     }
 }
 
@@ -120,15 +125,18 @@ fn zoom_for_pointer(x: f32, zoom: f32) -> f32 {
 
 /// Drag handle in the bottom-right corner. The layout is fixed, so resizing scales the whole
 /// editor: egui-baseview resizes the window to `SIZE * zoom` when the zoom factor changes.
-fn resize_corner(ui: &mut Ui) {
+fn resize_corner(ui: &mut Ui, p: &NeuralMasterParams) {
     let screen = ui.ctx().content_rect();
     let rect = Rect::from_min_max(screen.max - vec2(18.0, 18.0), screen.max);
     let resp = ui
         .interact(rect, egui::Id::unique("resize-corner"), Sense::drag())
         .on_hover_cursor(egui::CursorIcon::ResizeNwSe);
     if let Some(pos) = resp.interact_pointer_pos().filter(|_| resp.dragged()) {
-        let zoom = ui.ctx().zoom_factor();
-        ui.ctx().set_zoom_factor(zoom_for_pointer(pos.x, zoom));
+        let zoom = zoom_for_pointer(pos.x, ui.ctx().zoom_factor());
+        ui.ctx().set_zoom_factor(zoom);
+        if let Ok(mut saved) = p.editor_zoom.lock() {
+            *saved = zoom;
+        }
     }
     nice_plug_egui::resizable_window::paint_resize_corner(ui, &resp);
 }
@@ -1579,9 +1587,9 @@ fn history_graph(ui: &mut Ui, p: &NeuralMasterParams, t: &Telemetry) {
 }
 
 /// Recessed OLED metric readout tile in the I/O rail.
-fn oled_metric(ui: &mut Ui, label: &str, value: String, color: Color32, alert: Option<Color32>) {
+fn oled_metric(ui: &mut Ui, label: &str, value: String, color: Color32, alert: Option<Color32>) -> egui::Response {
     let w = ui.available_width();
-    let (rect, _) = ui.allocate_exact_size(vec2(w, 32.0), Sense::hover());
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, 32.0), Sense::hover());
     let p = ui.painter();
     p.rect_filled(rect, 3.0_f32, WELL);
     let border = alert.unwrap_or(EDGE);
@@ -1600,6 +1608,7 @@ fn oled_metric(ui: &mut Ui, label: &str, value: String, color: Color32, alert: O
         FontId::monospace(12.0),
         color,
     );
+    resp
 }
 
 fn rail(
@@ -1655,6 +1664,15 @@ fn rail(
             TEXT,
             None,
         );
+        let integrated = load(&t.out_integrated);
+        oled_metric(
+            ui,
+            "INTEGRATED OUT*",
+            if integrated > -69.0 { format!("{integrated:.1} LUFS") } else { "--".to_string() },
+            TEXT,
+            None,
+        )
+        .on_hover_text("Integrated loudness of the processed signal since playback started.");
         let (trim_dry, trim_wet) = (load(&t.trim_dry_db), load(&t.trim_wet_db));
         let (matched, matched_color, matched_alert) = if !p.gain_match.value() {
             ("OFF".to_string(), DIM, None)
@@ -1704,6 +1722,92 @@ fn rail(
             }
         });
     });
+}
+
+/// Band name for the mix check: the extremes get the words engineers use for them.
+fn band_name(band: usize) -> String {
+    match band {
+        0 => "Sub (31 Hz)".to_string(),
+        1 => "Low end (63 Hz)".to_string(),
+        8 => "Presence (8 kHz)".to_string(),
+        9 => "Air (16 kHz)".to_string(),
+        k => {
+            let hz = CENTERS[k.min(N_BANDS - 1)];
+            if hz >= 1_000.0 { format!("{:.0} kHz", hz / 1_000.0) } else { format!("{hz:.0} Hz") }
+        }
+    }
+}
+
+/// One finding as `(headline, short advice, full advice, colour)`; `None` for an empty slot.
+fn finding_text(packed: u32, value: f32) -> Option<(String, &'static str, &'static str, Color32)> {
+    let band = (packed & 0xff) as usize;
+    Some(match Code::from_u8((packed >> 8) as u8)? {
+        Code::BandExcess => (
+            format!("{} {value:+.1} dB", band_name(band)),
+            "cut in the mix",
+            "More energy here than the masters carry, and more than the tone stage corrects. Cut it in the mix.",
+            AMBER,
+        ),
+        Code::BandShort => (
+            format!("{} {value:+.1} dB", band_name(band)),
+            "boost in the mix",
+            "Less energy here than the masters carry, and more than the tone stage corrects. Boost it in the mix.",
+            YELLOW,
+        ),
+        Code::PhaseRisk => (
+            format!("Correlation {value:.2}"),
+            "check in mono",
+            "The image is wider or more out of phase than real masters. Mono playback will lose energy.",
+            CRIMSON,
+        ),
+        Code::Squashed => (
+            format!("Crest {value:.1} dB"),
+            "already squashed",
+            "The mix has little crest left, so the target is out of reach. More level only adds limiting.",
+            CRIMSON,
+        ),
+        Code::TargetTooHot => (
+            "Target out of reach".to_string(),
+            "lower the target",
+            "The limiter is at its 4 dB budget and the output is still under target. Lower the target.",
+            AMBER,
+        ),
+    })
+}
+
+fn mix_check(ui: &mut Ui, t: &Telemetry) {
+    let progress = load(&t.mix_progress);
+    let findings: Vec<_> = (0..MAX_FINDINGS)
+        .filter_map(|k| finding_text(t.mix_codes[k].load(Ordering::Relaxed), load(&t.mix_values[k])))
+        .collect();
+    ui.spacing_mut().item_spacing.y = 3.0;
+    ui.horizontal(|ui| {
+        if progress < 1.0 {
+            ui.label(small(format!("LISTENING {:.0}%", progress * 100.0), DIM)).on_hover_text(
+                "The check averages 10 s of music before it reports. It restarts when playback starts.",
+            );
+        } else if findings.is_empty() {
+            ui.label(small("NO MIX ISSUES", EMERALD))
+                .on_hover_text("Tone, stereo image and loudness are all within what real masters show.");
+        } else {
+            ui.label(small("AVERAGED SINCE PLAY", DIM));
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if neon_button(ui, "RESET", true, AMBER, 15.0).clicked() {
+                t.mix_reset.store(true, Ordering::Relaxed);
+            }
+        });
+    });
+    for (head, short, advice, color) in findings {
+        ui.horizontal(|ui| {
+            let (dot, _) = ui.allocate_exact_size(vec2(6.0, 10.0), Sense::hover());
+            ui.painter().circle_filled(dot.center(), 2.5, color);
+            ui.label(RichText::new(head).monospace().size(10.0).color(color));
+            ui.label(small(short, DIM));
+        })
+        .response
+        .on_hover_text(advice);
+    }
 }
 
 /// Flux-style luminous goniometer & phase correlation display.
@@ -2001,7 +2105,7 @@ fn draw(
             ui.label(small("MLP 11-24-24-4", DIM));
         });
     });
-    ui.add_space(5.0);
+    ui.add_space(8.0);
 
     ui.horizontal_top(|ui| {
         let main_w = (ui.available_width() - RAIL_W - ui.spacing().item_spacing.x).max(240.0);
@@ -2015,7 +2119,7 @@ fn draw(
                 });
                 vectorscope_display(ui, scope);
             });
-            ui.add_space(2.0);
+            ui.add_space(6.0);
 
             panel(ui, "MASTER ASSISTANT · 200 ms INFERENCE", Some(if ai_on { AMBER } else { DIM }), |ui| {
                 ui.horizontal(|ui| {
@@ -2063,7 +2167,7 @@ fn draw(
                     ai_chip(ui, chip_w, "OUT", db_string(aout), aout / 12.0, ai_on);
                 });
             });
-            ui.add_space(2.0);
+            ui.add_space(6.0);
 
             let ai_opt = |v: f32| ai_on.then_some(v);
             ui.columns(4, |cols| {
@@ -2160,10 +2264,13 @@ fn draw(
                     },
                 );
             });
-            ui.add_space(2.0);
+            ui.add_space(6.0);
 
-            panel(ui, "SHORT-TERM LOUDNESS · 30 s HISTORY†", Some(CYAN), |ui| {
-                history_graph(ui, p, t)
+            ui.columns(2, |cols| {
+                panel(&mut cols[0], "SHORT-TERM LOUDNESS · 30 s HISTORY†", Some(CYAN), |ui| {
+                    history_graph(ui, p, t)
+                });
+                panel(&mut cols[1], "MIX CHECK", Some(AMBER), |ui| mix_check(ui, t));
             });
         });
         ui.vertical(|ui| rail(ui, p, t, meters, setter));
@@ -2214,10 +2321,11 @@ mod tests {
     #[test]
     fn corner_drag_scales_the_window_within_limits() {
         // Pointer at the corner of an unzoomed window keeps zoom 1.
-        assert_eq!(zoom_for_pointer(900.0, 1.0), 1.0);
-        // At zoom 1.5 the same physical spot is 600 points, so the zoom does not drift.
-        assert_eq!(zoom_for_pointer(600.0, 1.5), 1.0);
-        assert_eq!(zoom_for_pointer(1080.0, 1.0), 1.2);
+        let w = SIZE.0 as f32;
+        assert_eq!(zoom_for_pointer(w, 1.0), 1.0);
+        // At zoom 1.5 the same physical spot is w / 1.5 points, so the zoom does not drift.
+        assert_eq!(zoom_for_pointer(w / 1.5, 1.5), 1.0);
+        assert_eq!(zoom_for_pointer(w * 1.2, 1.0), 1.2);
         assert_eq!(zoom_for_pointer(100.0, 1.0), ZOOM_RANGE.0);
         assert_eq!(zoom_for_pointer(5000.0, 1.0), ZOOM_RANGE.1);
     }
@@ -2260,8 +2368,23 @@ mod tests {
             (&t.ai_width, 1.1),
             (&t.ai_output, -0.5),
             (&t.ai_active, 1.0),
+            (&t.out_integrated, -14.2),
+            (&t.mix_progress, 1.0),
         ] {
             field.store(v, Ordering::Relaxed);
+        }
+        // The worst case for the rail: every mix-check slot filled.
+        for (k, (code, band, value)) in [
+            (Code::TargetTooHot, 0u32, 6.0f32),
+            (Code::PhaseRisk, 0, -0.1),
+            (Code::BandExcess, 0, 9.5),
+            (Code::BandShort, 9, -10.0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            t.mix_codes[k].store((code as u32) << 8 | band, Ordering::Relaxed);
+            t.mix_values[k].store(value, Ordering::Relaxed);
         }
         t
     }
