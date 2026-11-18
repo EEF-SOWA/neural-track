@@ -1402,6 +1402,89 @@ fn compare_set_command(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// Every WAV in `dir` as `(song id, path)`, sorted, so the first file of a song is its master.
+fn wav_groups(dir: &str) -> Result<Vec<(String, String)>, String> {
+    let mut files: Vec<(String, String)> = Vec::new();
+    for entry in fs::read_dir(dir).map_err(|e| format!("{dir}: {e}"))? {
+        let path = entry.map_err(|e| e.to_string())?.path();
+        if !path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("wav"))
+        {
+            continue;
+        }
+        let stem = path
+            .file_stem()
+            .map_or_else(String::new, |s| s.to_string_lossy().into_owned());
+        files.push((group_key(&stem), path.to_string_lossy().into_owned()));
+    }
+    files.sort();
+    if files.is_empty() {
+        return Err(format!("{dir}: no WAV files"));
+    }
+    Ok(files)
+}
+
+/// `diagnose-stats <dir> [--max-seconds N]`: how far the masters in `dir` spread around the
+/// built-in tone curve, and their correlation and crest factor. The mix-check thresholds in
+/// `dsp/src/diagnose.rs` are read off this table.
+fn diagnose_stats_command(args: &[String]) -> Result<(), String> {
+    let Some(dir) = args.first() else {
+        return Err("usage: neural-master-train diagnose-stats <dir> [--max-seconds N]".into());
+    };
+    let max_seconds: f32 = match args.get(1).map(String::as_str) {
+        None => 60.0,
+        Some("--max-seconds") => args
+            .get(2)
+            .and_then(|s| s.parse().ok())
+            .ok_or("--max-seconds needs a number")?,
+        Some(other) => return Err(format!("unknown argument {other:?}")),
+    };
+    // Columns: ten band deviations (dB), correlation, crest (dB).
+    let mut rows: Vec<[f32; N_BANDS + 2]> = Vec::new();
+    let mut last_group = String::new();
+    for (group, path) in &wav_groups(dir)? {
+        if *group == last_group {
+            continue;
+        }
+        last_group = group.clone();
+        let wav = read_wav(path)?;
+        let frames = stereo_frames(&wav);
+        let limit = ((wav.sample_rate * max_seconds) as usize).min(frames.len());
+        let mut engine = Engine::new(wav.sample_rate);
+        for frame in frames.iter().take(limit) {
+            engine.process(frame[0], frame[1]);
+        }
+        let Some(m) = engine.mix_summary() else {
+            continue;
+        };
+        let mut row = [0.0; N_BANDS + 2];
+        for k in 0..N_BANDS {
+            row[k] = m.tone.db[k] - DEFAULT_TARGET_DB[k];
+        }
+        (row[N_BANDS], row[N_BANDS + 1]) = (m.correlation, m.crest_db);
+        rows.push(row);
+    }
+    if rows.is_empty() {
+        return Err(format!("{dir}: no readable audio"));
+    }
+    println!("{} songs, first {max_seconds:.0} s each", rows.len());
+    println!("measure,p5,p10,p50,p90,p95");
+    for col in 0..N_BANDS + 2 {
+        let mut values: Vec<f32> = rows.iter().map(|r| r[col]).collect();
+        values.sort_by(f32::total_cmp);
+        let at = |q: usize| values[(values.len() * q / 100).min(values.len() - 1)];
+        let name = match col {
+            k if k < N_BANDS => format!("band {:.0} Hz dev dB", neural_master_dsp::tone::CENTERS[k]),
+            k if k == N_BANDS => "correlation".to_string(),
+            _ => "crest dB".to_string(),
+        };
+        println!("{name},{:.2},{:.2},{:.2},{:.2},{:.2}", at(5), at(10), at(50), at(90), at(95));
+    }
+    Ok(())
+}
+
 /// `tone-target <dir> [--max-seconds N]`: median ten-band shape of every master in `dir`.
 ///
 /// Files are grouped by song id so the three degraded variants of one SonicMaster track count
@@ -1427,25 +1510,7 @@ fn tone_target_command(args: &[String]) -> Result<(), String> {
         index += 1;
     }
 
-    let mut files: Vec<(String, String)> = Vec::new();
-    for entry in fs::read_dir(dir).map_err(|e| format!("{dir}: {e}"))? {
-        let path = entry.map_err(|e| e.to_string())?.path();
-        if !path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("wav"))
-        {
-            continue;
-        }
-        let stem = path
-            .file_stem()
-            .map_or_else(String::new, |s| s.to_string_lossy().into_owned());
-        files.push((group_key(&stem), path.to_string_lossy().into_owned()));
-    }
-    files.sort();
-    if files.is_empty() {
-        return Err(format!("{dir}: no WAV files"));
-    }
+    let files = wav_groups(dir)?;
 
     let seen = files.len();
     let mut profiles: Vec<[f32; N_BANDS]> = Vec::new();
@@ -1817,6 +1882,13 @@ fn main() {
             process::exit(2);
         }
         if let Err(e) = stats_command(&args[1]) {
+            eprintln!("error: {e}");
+            process::exit(1);
+        }
+        return;
+    }
+    if args.first().map(String::as_str) == Some("diagnose-stats") {
+        if let Err(e) = diagnose_stats_command(&args[1..]) {
             eprintln!("error: {e}");
             process::exit(1);
         }

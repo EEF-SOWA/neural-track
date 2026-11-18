@@ -14,6 +14,7 @@
 
 pub mod analysis;
 pub mod chain;
+pub mod diagnose;
 pub mod engine;
 pub mod features;
 pub mod gain_match;

@@ -177,6 +177,13 @@ impl ToneMeter {
         ToneProfile::from_energy(&self.sum)
     }
 
+    /// Restart [`integrated`](Self::integrated) without touching the filters or the 500 ms
+    /// average, so the live curve does not glitch.
+    pub fn reset_integrated(&mut self) {
+        self.sum = [0.0; N_BANDS];
+        self.count = 0;
+    }
+
     pub fn samples(&self) -> u64 {
         self.count
     }

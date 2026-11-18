@@ -1,6 +1,7 @@
 //! The whole per-sample path: analyzer, tone meter, model, loudness loop, chain and gain match.
 //! The plugin and the offline `render` both run this, so a new stage is added in one place.
 
+use crate::diagnose::{MixStats, MixSummary};
 use crate::features::N_FEATURES;
 use crate::{
     fit_band_gains, target_trim_step, Analyzer, ChainParams, Features, GainMatch, MasteringChain,
@@ -136,6 +137,8 @@ pub struct Engine {
     pub target_trim: f32,
     /// The last analysis step found the loudness target out of reach.
     pub unreachable: bool,
+    /// Mix-check averages over the current playback run.
+    pub mix: MixStats,
     analyzer: Analyzer,
     controls: Controls,
     learner: Learner,
@@ -162,6 +165,7 @@ impl Engine {
             last_tone: ToneProfile::FLAT,
             target_trim: 0.0,
             unreachable: false,
+            mix: MixStats::default(),
             analyzer: Analyzer::new(sample_rate),
             controls: Controls::default(),
             learner: Learner::default(),
@@ -197,6 +201,7 @@ impl Engine {
         self.last_tone = ToneProfile::FLAT;
         self.target_trim = 0.0;
         self.unreachable = false;
+        self.mix.reset();
         self.learner = Learner::default();
         self.dry_delay = [(0.0, 0.0); LOOKAHEAD_SAMPLES];
         self.dry_idx = 0;
@@ -218,6 +223,17 @@ impl Engine {
         } else {
             -1.0
         }
+    }
+
+    /// Restart the mix-check averages, e.g. when playback starts.
+    pub fn reset_mix(&mut self) {
+        self.mix.reset();
+        self.tone.reset_integrated();
+    }
+
+    /// The averaged mix measurement, once enough music has played.
+    pub fn mix_summary(&self) -> Option<MixSummary> {
+        self.mix.summary(self.tone.integrated())
     }
 
     /// The ten-band tone-target gains for `last_tone`.
@@ -287,6 +303,7 @@ impl Engine {
         let mut features = self.analyzer.snapshot();
         features.target_lufs = self.controls.target_lufs;
         self.last_features = features;
+        self.mix.push(&features);
         self.last_tone = self.tone.snapshot();
 
         if self.controls.ai_hold {
