@@ -356,32 +356,39 @@ stages engaged with clip 0.5: chain 304 ns/sample, process path 336 ns/sample (w
 
 - `dsp/src/multiband.rs`: three-band downward compressor before the glue. An LR4 tree splits at
   150 Hz and 3 kHz, with the high crossover's allpass on the low band, so the bands sum to a flat
-  allpass. Each band is compressed (3:1, 6 dB knee) when it rises 2 dB over its own 3 s level, so
-  it acts the same at any input level. The low band detector is slower (50 ms RMS, 30/300 ms) so
-  it does not follow the bass waveform: a steady 50 Hz tone stays under 0.3 % THD.
+  allpass. Each band is compressed (3:1, 6 dB knee) when it rises 2 dB over its own reference
+  level, so it acts the same at any input level. The reference rises over 0.2 s and falls over
+  3 s. The low band detector is slower (50 ms RMS, 30/300 ms) so it does not follow the bass
+  waveform: a steady 50 Hz tone stays under 0.3 % THD.
 - New host param `mb_amount` ("Multiband", 0..1, default 0), a MULTI knob in DYNAMICS. It scales
   the gain reduction, so the onset is continuous. At 0 the stage is skipped and the render is
   byte-identical; switching it on or off crossfades over 20 ms to hide the allpass phase step.
   The assistant does not set it yet.
-- A first version split the audio by subtraction (`x - LP(x)`) for an exact sum. Its mid band
-  kept most of a 50 Hz tone, so the fast mid gain distorted the bass (2 % THD). The allpass tree
-  replaced it.
+- Two designs were dropped on the way. Splitting by subtraction (`x - LP(x)`) gave an exact sum,
+  but its mid band kept most of a 50 Hz tone and the fast mid gain distorted the bass (2 % THD).
+  A symmetric 3 s reference ducked every entry into an empty band: bass entering after a
+  breakdown read -10.6 dB at +0.1 s, -7.1 at 0.5 s, -3.8 at 1 s and -1.3 at 2 s. With the 0.2 s
+  rise it reads -5.1, -1.7, -0.4 and -0.1 (`a_band_that_was_empty_does_not_duck_a_new_entry`),
+  and a kick over steady mids still takes -5.4 dB on the low band only.
 - No makeup per band: the tone fit never sees this stage, so makeup would leave an uncorrected
-  tilt. The loudness loop restores the level.
+  tilt. The loudness loop restores the level. The glue uses the same symmetric 3 s reference;
+  broadband jumps are smaller there, so it is left alone.
 
-Mean band gain reduction at amount 1, `render --mb 1`, four SonicMaster mixes (the static tone
-shift a user hears is the spread between the bands):
+Mean band gain reduction at amount 1, `render --mb 1`, four SonicMaster mixes. The spread between
+the bands is the static tone shift, at most 0.2 dB:
 
 | song | low | mid | high |
 |---|---|---|---|
-| 1000079 | -0.55 | -0.52 | -0.69 |
-| 10027 | -0.77 | -0.76 | -0.90 |
-| 1003509 | -0.57 | -1.15 | -1.08 |
-| 1003815 | -0.79 | -0.92 | -2.05 |
+| 1000079 | -0.13 | -0.13 | -0.13 |
+| 10027 | -0.14 | -0.15 | -0.22 |
+| 1003509 | -0.11 | -0.18 | -0.22 |
+| 1003815 | -0.13 | -0.25 | -0.32 |
 
-At -9 LUFS the misses stay within 0.4 dB with the multiband at 1 (1003509 reports 11
-out-of-reach steps, against 0 without it). `profile`, every stage engaged (clip 0.5,
-multiband 0.5): chain 396 ns/sample, process path 435 ns/sample (was 336).
+Loudness is unchanged within 0.1 dB at -14 and at -9 (all four within 0.2 dB of -9, no
+out-of-reach steps). The -14 rows overshoot by up to +1.1 dB with the multiband off as well:
+that comes from the loop at strength 0.8, not from this stage. `profile`, every stage engaged
+(clip 0.5, multiband 0.5): chain 396 ns/sample, process path 435 ns/sample (was 336); three
+`powf` per sample are most of it.
 
 ## Performance (measured 2026-11-18)
 

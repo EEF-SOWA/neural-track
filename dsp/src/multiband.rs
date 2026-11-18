@@ -6,8 +6,9 @@
 //! detector. At amount 0 the stage is skipped, so the neutral chain stays a bit-exact wire; turning
 //! it on or off crossfades over 20 ms, which hides the allpass's phase step.
 //!
-//! Like the glue, a band is compressed only when it rises above its own 3 s level, so the stage
-//! acts the same at any input level. There is no makeup: the analyzer and tone fit never see this
+//! Like the glue, a band is compressed only when it rises above its own reference level, so the
+//! stage acts the same at any input level. The reference rises over 0.2 s and falls over 3 s, so
+//! a band that was empty does not duck what enters it. There is no makeup: the analyzer and tone fit never see this
 //! stage, so a per-band makeup would leave a tilt nothing corrects; the loudness loop restores
 //! the overall level instead. `amount` scales the gain reduction, so the onset is continuous.
 
@@ -119,13 +120,17 @@ impl Band {
         (self.rms_sq, self.lvl_sq, self.env_db, self.warm) = (0.0, 0.0, 0.0, warm);
     }
 
-    /// Feed one detector sample's power; returns the band gain (linear).
+    /// Feed one detector sample's power; returns the band gain (linear). `a_lvl` is the
+    /// reference level's (rise, fall) coefficient pair.
     #[inline]
-    fn step(&mut self, power: f32, a_lvl: f32, amount: f32) -> f32 {
+    fn step(&mut self, power: f32, a_lvl: (f32, f32), amount: f32) -> f32 {
         self.rms_sq = flush(self.rms_sq + self.a_rms * (power - self.rms_sq));
+        // The reference rises fast and falls slowly: a band that was empty (a breakdown) must
+        // not read the next entry as a 30 dB jump and duck it for seconds.
+        let a_lvl = if self.rms_sq > self.lvl_sq { a_lvl.0 } else { a_lvl.1 };
         let a_lvl = if self.warm > 0 {
             self.warm -= 1;
-            10.0 * a_lvl
+            (10.0 * a_lvl).min(1.0)
         } else {
             a_lvl
         };
@@ -164,7 +169,8 @@ pub struct Multiband {
     low_ap: Bq,
     low_ap_z: [[f32; 2]; 2],
     bands: [Band; 3],
-    a_lvl: f32,
+    /// Reference level coefficients: rise over 0.2 s, fall over 3 s.
+    a_lvl: (f32, f32),
     warm_len: usize,
     /// Crossfade from the input (0) to the band sum (1).
     mix: f32,
@@ -181,7 +187,7 @@ impl Multiband {
             low_ap: Bq::default(),
             low_ap_z: [[0.0; 2]; 2],
             bands: [Band::default(); 3],
-            a_lvl: 0.0,
+            a_lvl: (0.0, 0.0),
             warm_len: 0,
             mix: 0.0,
             a_mix: 0.0,
@@ -202,7 +208,8 @@ impl Multiband {
         self.bands[0].set_times(sr, 0.050, 0.030, 0.300);
         self.bands[1].set_times(sr, 0.010, 0.005, 0.150);
         self.bands[2].set_times(sr, 0.010, 0.005, 0.150);
-        self.a_lvl = 1.0 - (-1.0 / (3.0 * sr)).exp();
+        let coeff = |s: f32| 1.0 - (-1.0 / (s * sr)).exp();
+        self.a_lvl = (coeff(0.2), coeff(3.0));
         self.warm_len = (0.5 * sr) as usize;
         self.a_mix = 1.0 - (-1.0 / (0.020 * sr / 5.0)).exp();
         self.reset();
@@ -315,6 +322,28 @@ mod tests {
         }
         assert!(low_min < -2.0, "low band {low_min} dB");
         assert!(mid_min > -0.5, "mid band {mid_min} dB");
+    }
+
+    /// A drop: the bass enters a band that held nothing for seconds. It must not be ducked hard
+    /// and then swell in.
+    #[test]
+    fn a_band_that_was_empty_does_not_duck_a_new_entry() {
+        let mut m = Multiband::new(48_000.0);
+        let entry = 48_000 * 6;
+        let mut at = Vec::new();
+        for i in 0..entry + 48_000 * 3 {
+            let bass = if i >= entry { sine(i, 60.0, 0.5) } else { 0.0 };
+            let x = sine(i, 1_000.0, 0.2) + bass;
+            m.process(x, x, 1.0);
+            for (k, s) in [0.1f32, 0.5, 1.0, 2.0].iter().enumerate() {
+                if i == entry + (s * 48_000.0) as usize {
+                    at.push((k, *s, m.gains_db()[0]));
+                }
+            }
+        }
+        // A compressor still catches the entry itself (about -5 dB for 100 ms); what must not
+        // happen is the old multi-second swell (-7 dB at 0.5 s, -4 dB at 1 s).
+        assert!(at[1].2 > -2.0 && at[2].2 > -0.5, "low band after the entry: {at:?}");
     }
 
     #[test]
