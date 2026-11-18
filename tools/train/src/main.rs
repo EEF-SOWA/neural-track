@@ -13,7 +13,7 @@ use neural_master_dsp::features::{
 };
 use neural_master_dsp::model::{N_HIDDEN1, N_HIDDEN2};
 use neural_master_dsp::{
-    fit_eq_gains, integrated_lufs, target_trim_step, Analyzer, ChainParams, LoudnessMeter,
+    fit_band_gains, integrated_lufs, target_trim_step, Analyzer, ChainParams, LoudnessMeter,
     MasteringChain, Model, ToneMeter, ToneProfile, DEFAULT_TARGET_DB, N_BANDS,
 };
 use std::fs;
@@ -296,26 +296,31 @@ struct Labelled {
 }
 
 const FEATURE_HEADER: &str = "loudness_db,crest_db,low_ratio,mid_ratio,high_ratio,dynamics_db,correlation,peak_db,transient_density,centroid,target_lufs";
-const SETTING_HEADER: &str = "input_db,low_db,mid_db,high_db,glue,width,output_db";
+const SETTING_HEADER: &str = "input_db,glue,width,output_db";
 
-/// One CSV row: 11 measured features followed by 7 mastering settings chosen for that mix.
-/// An optional leading `song` column is accepted so the holdout can be split by song.
+/// One CSV row: 11 measured features followed by 4 mastering settings chosen for that mix.
+/// An optional leading `song` column is accepted so the holdout can be split by song. The old
+/// 7-setting rows (input, low, mid, high, glue, width, output) are still read; their three EQ
+/// columns are ignored because tone now comes from the fitted ten-band curve, not the model.
 fn parse_row(line: &str) -> Result<Labelled, String> {
     let parts: Vec<&str> = line.trim().split(',').map(str::trim).collect();
-    let (group, values) = if parts.len() == N_FEATURES + N_SETTINGS + 1 {
+    let (group, values) = if parts.len() == N_FEATURES + N_SETTINGS + 1
+        || parts.len() == N_FEATURES + 7 + 1
+    {
         (Some(parts[0].to_string()), &parts[1..])
     } else {
         (None, &parts[..])
     };
-    if values.len() != N_FEATURES + N_SETTINGS {
+    if values.len() != N_FEATURES + N_SETTINGS && values.len() != N_FEATURES + 7 {
         return Err(format!(
-            "expected {} or {} columns, found {}",
+            "expected {} (4 settings), {} (legacy 7 settings) columns or either with a leading \
+             `song`, found {}",
             N_FEATURES + N_SETTINGS,
-            N_FEATURES + N_SETTINGS + 1,
+            N_FEATURES + 7,
             parts.len()
         ));
     }
-    let mut raw = [0.0f32; N_FEATURES + N_SETTINGS];
+    let mut raw = [0.0f32; N_FEATURES + 7];
     let column_offset = if group.is_some() { 2 } else { 1 };
     for (i, part) in values.iter().enumerate() {
         let value: f32 = part
@@ -329,16 +334,17 @@ fn parse_row(line: &str) -> Result<Labelled, String> {
     }
     let mut f_raw = [0.0f32; N_FEATURES];
     f_raw.copy_from_slice(&raw[..N_FEATURES]);
-    let mut s_raw = [0.0f32; N_SETTINGS];
-    s_raw.copy_from_slice(&raw[N_FEATURES..]);
+    // New layout: input, glue, width, output. Legacy: input, low, mid, high, glue, width, output.
+    let (input_db, glue, width, output_db) = if values.len() == N_FEATURES + N_SETTINGS {
+        (raw[11], raw[12], raw[13], raw[14])
+    } else {
+        (raw[11], raw[15], raw[16], raw[17])
+    };
     let mut settings = Settings {
-        input_db: s_raw[0],
-        low_db: s_raw[1],
-        mid_db: s_raw[2],
-        high_db: s_raw[3],
-        glue: s_raw[4],
-        width: s_raw[5],
-        output_db: s_raw[6],
+        input_db,
+        glue,
+        width,
+        output_db,
     };
     settings.clamp_to_ranges();
     Ok(Labelled {
@@ -550,36 +556,32 @@ fn extract_features(path: &str, target_lufs: f32) -> Result<(), String> {
         .collect();
     println!("{}", row.join(","));
     eprintln!(
-        "Append the seven label columns ({SETTING_HEADER}) to use this row for --data training."
+        "Append the four label columns ({SETTING_HEADER}) to use this row for --data training."
     );
     Ok(())
 }
 
-/// Build a `Settings` from its 7-array form, clamped to the declared ranges.
+/// Build a `Settings` from its 4-array form, clamped to the declared ranges.
 fn settings_from(a: [f32; N_SETTINGS]) -> Settings {
     let mut s = Settings {
         input_db: a[0],
-        low_db: a[1],
-        mid_db: a[2],
-        high_db: a[3],
-        glue: a[4],
-        width: a[5],
-        output_db: a[6],
+        glue: a[1],
+        width: a[2],
+        output_db: a[3],
     };
     s.clamp_to_ranges();
     s
 }
 
-fn to_chain_params(s: &Settings) -> ChainParams {
+fn to_chain_params(s: &Settings, bands: &[f32; N_BANDS]) -> ChainParams {
     ChainParams {
         input_db: s.input_db,
-        low_db: s.low_db,
-        mid_db: s.mid_db,
-        high_db: s.high_db,
+        bands: *bands,
         output_db: s.output_db,
         ceiling_db: -1.0,
         glue: s.glue,
         width: s.width,
+        ..ChainParams::default()
     }
 }
 
@@ -611,15 +613,7 @@ fn fit_cost(
     let dc = out.crest_db - gt.crest_db;
     let dcorr = out.correlation - gt.correlation;
     let mut reg = 0.0f32;
-    let fitted = settings_from([
-        params.input_db,
-        params.low_db,
-        params.mid_db,
-        params.high_db,
-        params.glue,
-        params.width,
-        params.output_db,
-    ]);
+    let fitted = settings_from([params.input_db, params.glue, params.width, params.output_db]);
     for i in 0..N_SETTINGS {
         let range = SETTING_MAX[i] - SETTING_MIN[i];
         reg += ((fitted.as_array()[i] - init[i]) / range).powi(2);
@@ -631,7 +625,7 @@ fn fit_cost(
         + 0.004 * reg
 }
 
-/// Fit the seven chain settings for one (degraded input, ground-truth master) pair by
+/// Fit the four chain settings for one (degraded input, ground-truth master) pair by
 /// coordinate descent, rendering the *actual* runtime chain on the leading 8 s window.
 /// Returns the measured input features, the fitted settings and the initial/final cost.
 fn fit_pair(input_path: &str, gt_path: &str) -> Result<(Features, Settings, f32, f32), String> {
@@ -660,17 +654,33 @@ fn fit_pair(input_path: &str, gt_path: &str) -> Result<(Features, Settings, f32,
     let mut input_f = in_an.snapshot();
     input_f.target_lufs = target;
 
+    // The tone target is fitted once from the measured input towards the ground-truth master's
+    // curve and then held fixed; the descent only tunes what the model predicts.
+    let mut tone_meter = ToneMeter::new(inp.sample_rate);
+    for i in 0..frames {
+        let l = inp.samples[i * ch];
+        let r = if ch > 1 { inp.samples[i * ch + 1] } else { l };
+        tone_meter.process(l, r);
+    }
+    let mut gt_meter = ToneMeter::new(gt_wav.sample_rate);
+    for frame in gt_wav.samples.chunks_exact(gt_wav.channels) {
+        let l = frame[0];
+        let r = if gt_wav.channels > 1 { frame[1] } else { l };
+        gt_meter.process(l, r);
+    }
+    let bands = fit_band_gains(
+        &tone_meter.integrated().error_to(&gt_meter.integrated()),
+        inp.sample_rate,
+    );
+
     // Start from the calibrated teacher applied to the measured input.
     let init = reference_master(&input_f).as_array();
     let mut cur = init;
-    let mut best_cost = fit_cost(&inp, frames, &gt, &to_chain_params(&settings_from(cur)), &init);
+    let mut best_cost = fit_cost(&inp, frames, &gt, &to_chain_params(&settings_from(cur), &bands), &init);
 
-    // Coarse-to-fine coordinate descent, three sweeps over all seven parameters.
+    // Coarse-to-fine coordinate descent, three sweeps over all four parameters.
     const STEPS: [&[f32]; N_SETTINGS] = [
         &[4.0, 1.5, 0.5], // input_db
-        &[2.5, 1.0, 0.3], // low_db
-        &[2.5, 1.0, 0.3], // mid_db
-        &[2.5, 1.0, 0.3], // high_db
         &[0.3, 0.1],      // glue
         &[0.15, 0.05],    // width
         &[2.0, 0.7, 0.2], // output_db
@@ -683,7 +693,7 @@ fn fit_pair(input_path: &str, gt_path: &str) -> Result<(Features, Settings, f32,
                     let mut cand = cur;
                     cand[i] += sign * step;
                     let s = settings_from(cand);
-                    let cost = fit_cost(&inp, frames, &gt, &to_chain_params(&s), &init);
+                    let cost = fit_cost(&inp, frames, &gt, &to_chain_params(&s, &bands), &init);
                     if cost < best_cost {
                         best_cost = cost;
                         best_local = cand;
@@ -695,7 +705,7 @@ fn fit_pair(input_path: &str, gt_path: &str) -> Result<(Features, Settings, f32,
     }
     let fitted = settings_from(cur);
     let initial_cost =
-        fit_cost(&inp, frames, &gt, &to_chain_params(&settings_from(init)), &init);
+        fit_cost(&inp, frames, &gt, &to_chain_params(&settings_from(init), &bands), &init);
     Ok((input_f, fitted, initial_cost, best_cost))
 }
 
@@ -808,8 +818,9 @@ fn synthetic_set() -> Vec<(String, Vec<[f32; 2]>)> {
 
 struct Rendered {
     out: Vec<[f32; 2]>,
-    /// Max - min of each suggested setting (before the strength blend) after the first 5 s.
-    wander: [f32; N_SETTINGS],
+    /// Max - min of each suggested setting (before the strength blend) after the first 5 s,
+    /// plus the widest tone band in the last slot.
+    wander: [f32; N_SETTINGS + 1],
     clamps: u64,
     /// Final closed-loop trim and how many analysis steps reported the target out of reach.
     trim: f32,
@@ -819,25 +830,46 @@ struct Rendered {
 /// Run a signal through the plugin's own path: analyzer -> model every 200 ms -> chain, with
 /// manual controls at unity, AI strength `strength` and the default -1 dB ceiling.
 /// shortcut: mirrors `NeuralMaster::process` by hand, so a change there must be repeated here.
-fn render_signal(frames: &[[f32; 2]], sr: f32, target: f32, strength: f32) -> Rendered {
+fn render_signal(
+    frames: &[[f32; 2]],
+    sr: f32,
+    target: f32,
+    strength: f32,
+    ref_match: bool,
+) -> Rendered {
     let mut analyzer = Analyzer::new(sr);
+    let mut tone = ToneMeter::new(sr);
     let mut chain = MasteringChain::new(sr);
     chain.set_always_limit(strength > 0.0);
     let interval = ((sr * 0.2) as usize).max(1);
     let settle = (sr * 5.0) as usize;
     let neutral = Settings::default().as_array();
     let (mut lo, mut hi) = ([f32::MAX; N_SETTINGS], [f32::MIN; N_SETTINGS]);
+    let (mut blo, mut bhi) = ([f32::MAX; N_BANDS], [f32::MIN; N_BANDS]);
     let mut ai = Settings::default();
+    let mut bands = [0.0f32; N_BANDS];
     let (mut dry, mut wet) = (LoudnessMeter::new(sr), LoudnessMeter::new(sr));
     let (mut trim, mut unreachable) = (0.0f32, 0usize);
     let mut out = Vec::with_capacity(frames.len());
     for (i, &[l, r]) in frames.iter().enumerate() {
         analyzer.process_sample(l, r);
+        tone.process(l, r);
         dry.process_sample(l, r);
         if i % interval == interval - 1 {
             let mut f = analyzer.snapshot();
             f.target_lufs = target;
             ai = Model::infer_settings(&f);
+            // The tone target mirrors the plugin: REF on fits the curve towards the built-in
+            // master shape, gated on the assistant being enabled rather than on strength.
+            let profile = tone.snapshot();
+            bands = if ref_match && !profile.is_flat() {
+                fit_band_gains(
+                    &profile.error_to(&ToneProfile::from_db(DEFAULT_TARGET_DB)),
+                    sr,
+                )
+            } else {
+                [0.0; N_BANDS]
+            };
             if strength > 0.0 {
                 let limiter_db = 20.0 * chain.limiter_gain().max(1e-6).log10();
                 let step = target_trim_step(trim, target, dry.loudness_db(), wet.loudness_db(), limiter_db);
@@ -848,13 +880,16 @@ fn render_signal(frames: &[[f32; 2]], sr: f32, target: f32, strength: f32) -> Re
                 for (k, v) in ai.as_array().into_iter().enumerate() {
                     (lo[k], hi[k]) = (lo[k].min(v), hi[k].max(v));
                 }
+                for (k, v) in bands.iter().enumerate() {
+                    (blo[k], bhi[k]) = (blo[k].min(*v), bhi[k].max(*v));
+                }
             }
         }
         if i % 512 == 0 {
             let a = ai.as_array();
             let blend: [f32; N_SETTINGS] =
                 std::array::from_fn(|k| neutral[k] + (a[k] - neutral[k]) * strength);
-            let mut params = to_chain_params(&settings_from(blend));
+            let mut params = to_chain_params(&settings_from(blend), &bands);
             if strength > 0.0 {
                 params.output_db += trim;
             }
@@ -864,7 +899,13 @@ fn render_signal(frames: &[[f32; 2]], sr: f32, target: f32, strength: f32) -> Re
         wet.process_sample(ol, or);
         out.push([ol, or]);
     }
-    let wander = std::array::from_fn(|k| (hi[k] - lo[k]).max(0.0));
+    let mut wander = [0.0f32; N_SETTINGS + 1];
+    for (k, w) in wander.iter_mut().take(N_SETTINGS).enumerate() {
+        *w = (hi[k] - lo[k]).max(0.0);
+    }
+    wander[N_SETTINGS] = (0..N_BANDS)
+        .map(|k| (bhi[k] - blo[k]).max(0.0))
+        .fold(0.0f32, f32::max);
     Rendered { out, wander, clamps: chain.clamp_count(), trim, unreachable_steps: unreachable }
 }
 
@@ -876,13 +917,15 @@ fn peak_db(frames: &[[f32; 2]]) -> f32 {
 /// `render [--target LUFS] [--strength 0..1] [--out DIR] [mix.wav ...]`: one metrics row per
 /// signal. Without WAV paths it uses the built-in pink-noise set.
 fn render_command(args: &[String]) -> Result<(), String> {
-    let (mut target, mut strength, mut out_dir, mut paths) = (-14.0f32, 0.8f32, None, vec![]);
+    let (mut target, mut strength, mut out_dir, mut paths, mut ref_match) =
+        (-14.0f32, 0.8f32, None, vec![], true);
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let mut value = || it.next().ok_or(format!("{a} needs a value"));
         match a.as_str() {
             "--target" => target = value()?.parse().map_err(|_| "bad --target")?,
             "--strength" => strength = value()?.parse().map_err(|_| "bad --strength")?,
+            "--ref-match" => ref_match = value()?.parse().map_err(|_| "bad --ref-match")?,
             "--out" => out_dir = Some(value()?.clone()),
             _ => paths.push(a.clone()),
         }
@@ -898,14 +941,15 @@ fn render_command(args: &[String]) -> Result<(), String> {
         v
     };
     println!(
-        "target {target} LUFS, AI strength {strength}, ceiling -1 dBFS. Loudness is integrated over the whole signal."
+        "target {target} LUFS, AI strength {strength}, tone target {}, ceiling -1 dBFS. Loudness is integrated over the whole signal.",
+        if ref_match { "on" } else { "off" }
     );
     println!(
         "{:<28} {:>7} {:>7} {:>6} {:>7} {:>9} {:>6} {:>6} {:>6} {:>6} {:>5}",
         "signal", "in", "out", "miss", "peak", "clamps", "dIn", "dEQ", "dOut", "trim", "OOR"
     );
     for (name, sr, frames) in &signals {
-        let r = render_signal(frames, *sr, target, strength);
+        let r = render_signal(frames, *sr, target, strength, ref_match);
         let (lin, lout) = (integrated_lufs(frames, *sr), integrated_lufs(&r.out, *sr));
         let w = r.wander;
         println!(
@@ -917,8 +961,8 @@ fn render_command(args: &[String]) -> Result<(), String> {
             peak_db(&r.out),
             r.clamps,
             w[0],
-            w[1].max(w[2]).max(w[3]),
-            w[6],
+            w[N_SETTINGS],
+            w[3],
             r.trim,
             r.unreachable_steps,
         );
@@ -932,29 +976,22 @@ fn render_command(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// Random degradation and the settings that undo it. Only the invertible stages are used:
-/// input gain and width cancel exactly, EQ approximately (the serial shelf/bell biquads are not
-/// exactly invertible by negated gains), and glue stays 0 because it cannot be undone. The
-/// attenuation keeps the limiter out, so the pair stays linear.
-fn synth_settings(rng: &mut Rng, peak_db: f32) -> (Settings, Settings) {
+/// Random degradation and the settings that undo it. Only stages the model can express are
+/// used: input gain and width cancel exactly, and glue stays 0 because it cannot be undone.
+/// Tone is deliberately absent — the model no longer predicts EQ, so degrading with it would
+/// create labels the model cannot learn from. The attenuation keeps the limiter out, so the
+/// pair stays linear.
+fn synth_settings(rng: &mut Rng, peak_db: f32) -> (ChainParams, Settings) {
     let min_att = (peak_db + 6.0).clamp(1.0, 12.0);
     let att = min_att + rng.next() * (12.0 - min_att).max(0.0);
-    let eq = [0, 1, 2].map(|_| (rng.next() * 2.0 - 1.0) * 2.0);
     let width = 0.77 + rng.next() * 0.23;
-    let degradation = Settings {
+    let degradation = ChainParams {
         input_db: -att,
-        low_db: eq[0],
-        mid_db: eq[1],
-        high_db: eq[2],
-        glue: 0.0,
         width,
-        output_db: 0.0,
+        ..ChainParams::default()
     };
     let label = Settings {
         input_db: att,
-        low_db: -eq[0],
-        mid_db: -eq[1],
-        high_db: -eq[2],
         glue: 0.0,
         width: (1.0 / width).clamp(0.7, 1.3),
         output_db: 0.0,
@@ -1027,7 +1064,7 @@ fn synth_command(args: &[String]) -> Result<(), String> {
     let (degradation, label) = synth_settings(&mut rng, peak_db);
 
     let mut chain = MasteringChain::new(wav.sample_rate);
-    chain.set_target(to_chain_params(&degradation));
+    chain.set_target(degradation);
     chain.reset();
     let degraded: Vec<[f32; 2]> = frames
         .iter()
@@ -1050,12 +1087,9 @@ fn synth_command(args: &[String]) -> Result<(), String> {
     println!("song,{FEATURE_HEADER},{SETTING_HEADER}");
     println!("{group},{}", values.join(","));
     eprintln!(
-        "degradation: input {:+.1} dB, EQ {:+.1}/{:+.1}/{:+.1} dB, width {:.3} -> label restores \
-         input {:+.1} dB, width {:.3}; glue 0 (not invertible), limiter kept out by headroom",
+        "degradation: input {:+.1} dB, width {:.3} -> label restores input {:+.1} dB, width \
+         {:.3}; glue 0 (not invertible), limiter kept out by headroom",
         degradation.input_db,
-        degradation.low_db,
-        degradation.mid_db,
-        degradation.high_db,
         degradation.width,
         label.input_db,
         label.width
@@ -1517,11 +1551,7 @@ fn tone_match_command(args: &[String]) -> Result<(), String> {
         match args[index].as_str() {
             "--ref" => {
                 index += 1;
-                ref_dir = Some(
-                    args.get(index)
-                        .ok_or("--ref needs a directory")?
-                        .clone(),
-                );
+                ref_dir = Some(args.get(index).ok_or("--ref needs a directory")?.clone());
             }
             "--max-seconds" => {
                 index += 1;
@@ -1596,13 +1626,11 @@ fn tone_match_command(args: &[String]) -> Result<(), String> {
             None => ToneProfile::from_db(DEFAULT_TARGET_DB),
         };
 
-        let gains = fit_eq_gains(&before.error_to(&target), wav.sample_rate);
+        let gains = fit_band_gains(&before.error_to(&target), wav.sample_rate);
         let mut chain = MasteringChain::new(wav.sample_rate);
         chain.set_always_limit(false);
         chain.set_target(ChainParams {
-            low_db: gains[0],
-            mid_db: gains[1],
-            high_db: gains[2],
+            bands: gains,
             ..ChainParams::default()
         });
         let mut after_meter = ToneMeter::new(wav.sample_rate);
@@ -1683,7 +1711,7 @@ fn main() {
         if args.len() < 3 {
             eprintln!("usage: neural-master-train fit <input.wav> <gt_master.wav>");
             eprintln!(
-                "Prints one CSV row: 11 measured input features + 7 chain settings fitted by\n\
+                "Prints one CSV row: 11 measured input features + 4 chain settings fitted by\n\
                  coordinate descent so the runtime chain output matches the master's features."
             );
             process::exit(2);
@@ -1849,10 +1877,8 @@ fn main() {
     } else {
         format!("{} held-out labelled rows", holdout_rows.len())
     };
-    let names = [
-        "input_db", "low_db", "mid_db", "high_db", "glue", "width", "output_db",
-    ];
-    let units = ["dB", "dB", "dB", "dB", "0-1", "x", "dB"];
+    let names = ["input_db", "glue", "width", "output_db"];
+    let units = ["dB", "0-1", "x", "dB"];
     println!("\nHoldout ({holdout_label}), normalized MSE {mse:.6}");
     for i in 0..N_SETTINGS {
         println!(
@@ -1909,11 +1935,13 @@ fn main() {
         "# On-device model report\n\n\
          Generated by `cargo run --release -p neural-master-train`. This file is a build artefact.\n\n\
          ## What the model is\n\n\
-         A fully connected 11-24-24-7 MLP with tanh hidden layers and a linear output. It maps a\n\
+         A fully connected 11-24-24-4 MLP with tanh hidden layers and a linear output. It maps a\n\
          measurement of the input mix (loudness, crest, 3-band balance, dynamics, correlation,\n\
-         peak, transient density, centroid, target LUFS) to seven mastering settings (input gain,\n\
-         low/mid/high EQ, glue amount, stereo width, output trim). The delivery ceiling is a user\n\
-         parameter, not a model output.\n\n\
+         peak, transient density, centroid, target LUFS) to four mastering settings (input gain,\n\
+         glue amount, stereo width, output trim). Tone is deliberately absent: the ten-band\n\
+         target curve fitted from the measured spectrum owns the EQ, because a curve measured\n\
+         from the audio beats a network that only sees three band ratios. The delivery ceiling\n\
+         is a user parameter, not a model output.\n\n\
          {provenance_note}\n\
          ## Cost\n\n"
     );
@@ -1946,7 +1974,7 @@ fn main() {
 
     // Sanity: ranges and normalization helpers are shared with the runtime crate.
     assert!(normalize(FEATURE_MIN[0], FEATURE_MIN[0], FEATURE_MAX[0]) == -1.0);
-    assert!((denormalize(1.0, SETTING_MIN[4], SETTING_MAX[4]) - 1.0).abs() < 1e-6);
+    assert!((denormalize(1.0, SETTING_MAX[1], SETTING_MIN[1]) - 0.0).abs() < 1e-6);
 }
 
 #[cfg(test)]
@@ -1956,7 +1984,7 @@ mod tests {
     #[test]
     fn render_at_zero_strength_is_a_wire_and_measures_the_whole_signal() {
         let (name, frames) = synthetic_set().swap_remove(1); // steady pink, x0.3
-        let r = render_signal(&frames, 48_000.0, -14.0, 0.0);
+        let r = render_signal(&frames, 48_000.0, -14.0, 0.0, false);
         let lag = neural_master_dsp::LOOKAHEAD_SAMPLES;
         assert!(r.out[..lag].iter().all(|f| *f == [0.0, 0.0]));
         assert!(
@@ -1969,7 +1997,7 @@ mod tests {
 
     fn csv_line(group: Option<&str>) -> String {
         let mut values = [0.0f32; N_FEATURES + N_SETTINGS];
-        values[N_FEATURES + 5] = 1.0; // width
+        values[N_FEATURES + 2] = 1.0; // width
         let body = values
             .iter()
             .map(|v| format!("{v:.6}"))
@@ -2035,14 +2063,11 @@ mod tests {
         for _ in 0..64 {
             let (degradation, label) = synth_settings(&mut rng, -0.2);
             assert!(degradation.input_db + label.input_db < 1e-5);
-            assert!(degradation.low_db + label.low_db < 1e-5);
-            assert!(degradation.mid_db + label.mid_db < 1e-5);
-            assert!(degradation.high_db + label.high_db < 1e-5);
             assert!((degradation.width * label.width - 1.0).abs() < 0.01);
             assert_eq!(degradation.glue, 0.0);
+            assert!(degradation.bands.iter().all(|b| b.abs() < 1e-6));
             assert!(label.input_db >= 1.0 && label.input_db <= 12.0);
             assert!(label.width >= 0.7 && label.width <= 1.3);
-            assert!(label.low_db.abs() <= 2.0 && label.high_db.abs() <= 2.0);
         }
     }
 

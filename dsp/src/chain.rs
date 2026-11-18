@@ -1,9 +1,10 @@
-//! The mastering chain: input gain -> 3-band parallel EQ -> glue compressor -> stereo width ->
-//! output gain -> true-peak lookahead limiter. Every stage is allocation-free and runs per sample.
+//! The mastering chain: input gain -> EQ -> glue compressor -> stereo width -> output gain ->
+//! true-peak lookahead limiter. Every stage is allocation-free and runs per sample.
 //!
-//! The EQ uses a parallel one-pole band split (200 Hz / 4 kHz). Because `low + mid + high` is
-//! algebraically the input, unity gains are exactly transparent -- and an explicit unity branch
-//! passes the input through bit-for-bit when every control is at its default.
+//! The EQ is two series cascades: the user's three-band trim (low shelf 200 Hz, bell 900 Hz,
+//! high shelf 4 kHz) and the ten tone-target bells (one peaking filter per octave band, Q √2).
+//! Neutral coefficients are exactly identity in both, and an explicit unity branch passes the
+//! input through bit-for-bit when every control is at its default.
 //!
 //! The limiter detects inter-sample peaks with a 4x Lanczos-windowed sinc interpolator (8 taps,
 //! 3 fractional phases), delays the audio by [`LOOKAHEAD_SAMPLES`] and applies a gain envelope
@@ -13,6 +14,7 @@
 //! the unity wire included, is delayed by the same amount. Hosts must be told about that latency
 //! via `InitContext::set_latency_samples`.
 
+use crate::tone::{CENTERS, N_BANDS};
 use std::f32::consts::{PI, TAU};
 
 /// 2 ms at 48 kHz. Fixed so the host can be given a constant latency.
@@ -50,6 +52,10 @@ const EQ_LOW_HZ: f32 = 200.0;
 const EQ_MID_HZ: f32 = 900.0;
 const EQ_HIGH_HZ: f32 = 4_000.0;
 const EQ_MID_Q: f32 = 0.7;
+
+/// Q of the ten tone-target bells. One bell per octave band, and a peaking filter whose
+/// bandwidth is one octave has Q = f0/(f0·(√2−1/√2)) = √2, matching the meter's band split.
+const BAND_Q: f32 = std::f32::consts::SQRT_2;
 
 /// Direct-form II transposed biquad coefficients. `a0` is normalised to 1.
 #[derive(Clone, Copy)]
@@ -150,7 +156,34 @@ fn eq_filters(
     ]
 }
 
-/// Magnitude response of the three-band EQ at `f`, in dB. Used by the editor curve.
+/// The ten tone-target bells, one peaking filter per octave band.
+fn band_filters(bands: &[f32; N_BANDS], sample_rate: f32) -> [Biquad; N_BANDS] {
+    let mut filters: [Biquad; N_BANDS] = std::array::from_fn(|_| Biquad::IDENTITY);
+    for (j, db) in bands.iter().enumerate() {
+        let w = TAU * CENTERS[j] / sample_rate;
+        filters[j] = peaking(*db, w.cos(), w.sin(), BAND_Q);
+    }
+    filters
+}
+
+/// Magnitude of one biquad at `f`, in dB.
+fn biquad_db(filter: &Biquad, w: f32) -> f32 {
+    let (cos, sin) = (w.cos(), w.sin());
+    let z1 = (cos, -sin);
+    let z2 = (cos * cos - sin * sin, -2.0 * cos * sin);
+    let num = (
+        filter.b0 + filter.b1 * z1.0 + filter.b2 * z2.0,
+        filter.b1 * z1.1 + filter.b2 * z2.1,
+    );
+    let den = (
+        1.0 + filter.a1 * z1.0 + filter.a2 * z2.0,
+        filter.a1 * z1.1 + filter.a2 * z2.1,
+    );
+    let mag2 = (num.0 * num.0 + num.1 * num.1) / (den.0 * den.0 + den.1 * den.1).max(1e-20);
+    10.0 * mag2.max(1e-20).log10()
+}
+
+/// Magnitude response of the manual three-band EQ at `f`, in dB.
 pub fn eq_response_db(
     f: f32,
     low_db: f32,
@@ -161,23 +194,32 @@ pub fn eq_response_db(
     let nyquist = sample_rate * 0.5;
     let f = f.clamp(1.0, (nyquist - 1.0).max(1.0));
     let w = TAU * f / sample_rate;
-    let (cos, sin) = (w.cos(), w.sin());
-    let z1 = (cos, -sin);
-    let z2 = (cos * cos - sin * sin, -2.0 * cos * sin);
-    let mut total = 0.0f32;
-    for filter in eq_filters(low_db, mid_db, high_db, sample_rate) {
-        let num = (
-            filter.b0 + filter.b1 * z1.0 + filter.b2 * z2.0,
-            filter.b1 * z1.1 + filter.b2 * z2.1,
-        );
-        let den = (
-            1.0 + filter.a1 * z1.0 + filter.a2 * z2.0,
-            filter.a1 * z1.1 + filter.a2 * z2.1,
-        );
-        let mag2 = (num.0 * num.0 + num.1 * num.1) / (den.0 * den.0 + den.1 * den.1).max(1e-20);
-        total += 10.0 * mag2.max(1e-20).log10();
-    }
-    total
+    eq_filters(low_db, mid_db, high_db, sample_rate)
+        .iter()
+        .map(|filter| biquad_db(filter, w))
+        .sum()
+}
+
+/// Magnitude response of tone band `band`'s bell at `f` for a +1 dB gain, in dB. The RBJ peaking
+/// response is linear in the gain only near 0 dB, so the fit treats 1 dB as its unit and the
+/// small-signal error is well inside the ±3 dB clamp.
+pub fn band_response_db(f: f32, band: usize, sample_rate: f32) -> f32 {
+    let nyquist = sample_rate * 0.5;
+    let f = f.clamp(1.0, (nyquist - 1.0).max(1.0));
+    let w = TAU * f / sample_rate;
+    let centre = TAU * CENTERS[band] / sample_rate;
+    biquad_db(&peaking(1.0, centre.cos(), centre.sin(), BAND_Q), w)
+}
+
+/// Magnitude response of the ten tone-target bells at `f`, in dB.
+pub fn bands_response_db(f: f32, bands: &[f32; N_BANDS], sample_rate: f32) -> f32 {
+    let nyquist = sample_rate * 0.5;
+    let f = f.clamp(1.0, (nyquist - 1.0).max(1.0));
+    let w = TAU * f / sample_rate;
+    band_filters(bands, sample_rate)
+        .iter()
+        .map(|filter| biquad_db(filter, w))
+        .sum()
 }
 
 fn sinc(x: f32) -> f32 {
@@ -225,6 +267,9 @@ pub struct ChainParams {
     pub low_db: f32,
     pub mid_db: f32,
     pub high_db: f32,
+    /// Tone-target gains in dB, one per octave band. The reference match fits these; the manual
+    /// knobs above are a separate trim the user owns.
+    pub bands: [f32; N_BANDS],
     pub output_db: f32,
     pub ceiling_db: f32,
     pub glue: f32,
@@ -238,6 +283,7 @@ impl Default for ChainParams {
             low_db: 0.0,
             mid_db: 0.0,
             high_db: 0.0,
+            bands: [0.0; N_BANDS],
             output_db: 0.0,
             ceiling_db: -1.0,
             glue: 0.0,
@@ -254,6 +300,7 @@ impl ChainParams {
             && self.low_db.abs() < 1e-4
             && self.mid_db.abs() < 1e-4
             && self.high_db.abs() < 1e-4
+            && self.bands.iter().all(|b| b.abs() < 1e-4)
             && self.output_db.abs() < 1e-4
             && self.glue.abs() < 1e-4
             && (self.width - 1.0).abs() < 1e-4
@@ -294,6 +341,10 @@ pub struct MasteringChain {
     /// Three serial biquads (low shelf, mid bell, high shelf) and their state per channel.
     eq: [Biquad; 3],
     eq_z: [[[f32; 2]; 2]; 3],
+    /// Ten serial peaking bells realising the tone target, and their state per channel.
+    band_eq: [Biquad; N_BANDS],
+    band_z: [[[f32; 2]; 2]; N_BANDS],
+    last_bands: [f32; N_BANDS],
 
     sc: [f32; 4],
     rms_sq: f32,
@@ -371,6 +422,9 @@ impl MasteringChain {
             last_db: [f32::NAN; 6],
             eq: [Biquad::IDENTITY; 3],
             eq_z: [[[0.0; 2]; 2]; 3],
+            band_eq: [Biquad::IDENTITY; N_BANDS],
+            band_z: [[[0.0; 2]; 2]; N_BANDS],
+            last_bands: [f32::NAN; N_BANDS],
             sc: [0.0; 4],
             rms_sq: 0.0,
             lvl_sq: 0.0,
@@ -442,6 +496,7 @@ impl MasteringChain {
     pub fn reset(&mut self) {
         self.cur = self.target;
         self.eq_z = [[[0.0; 2]; 2]; 3];
+        self.band_z = [[[0.0; 2]; 2]; N_BANDS];
         (self.corr_l, self.corr_r, self.corr_lr) = (0.0, 0.0, 0.0);
         (self.sc, self.rms_sq, self.lvl_sq, self.gr_db_avg) = ([0.0; 4], 0.0, 0.0, 0.0);
         self.gr = 1.0;
@@ -469,6 +524,7 @@ impl MasteringChain {
             low_db: p.low_db.clamp(-12.0, 12.0),
             mid_db: p.mid_db.clamp(-12.0, 12.0),
             high_db: p.high_db.clamp(-12.0, 12.0),
+            bands: p.bands.map(|b| b.clamp(-12.0, 12.0)),
             output_db: p.output_db.clamp(-24.0, 24.0),
             ceiling_db: p.ceiling_db.clamp(-12.0, 0.0),
             glue: p.glue.clamp(0.0, 1.0),
@@ -542,6 +598,16 @@ impl MasteringChain {
                 self.sample_rate,
             );
         }
+        let mut bands_dirty = false;
+        for (i, band) in self.cur.bands.iter().enumerate() {
+            if !self.last_bands[i].is_finite() || (band - self.last_bands[i]).abs() > 0.02 {
+                self.last_bands[i] = *band;
+                bands_dirty = true;
+            }
+        }
+        if bands_dirty {
+            self.band_eq = band_filters(&self.cur.bands, self.sample_rate);
+        }
     }
 
     /// Two cascaded Butterworth biquads: a 4th-order Linkwitz-Riley high-pass at 120 Hz.
@@ -593,6 +659,10 @@ impl MasteringChain {
         c.ceiling_db += self.a_smooth * (t.ceiling_db - c.ceiling_db);
         c.glue += self.a_slow * (t.glue - c.glue);
         c.width += self.a_slow * (t.width - c.width);
+        // The tone-target bands move every analysis step, so smooth them like the knobs.
+        for (band, target_band) in c.bands.iter_mut().zip(t.bands) {
+            *band += self.a_smooth * (target_band - *band);
+        }
         self.refresh_gains();
 
         // 2. Input gain and EQ always run, so the filter state stays warm when the wire is
@@ -642,7 +712,7 @@ impl MasteringChain {
         (ol, or)
     }
 
-    /// Steps 1-2: input gain followed by the three serial EQ biquads.
+    /// Steps 1-2: input gain, the manual three-band biquads, then the ten tone-target bells.
     #[inline]
     fn eq_process(&mut self, l: f32, r: f32) -> (f32, f32) {
         let (mut l, mut r) = (l * self.g_in, r * self.g_in);
@@ -650,6 +720,11 @@ impl MasteringChain {
             let filter = self.eq[band];
             l = filter.process(&mut self.eq_z[band][0], l);
             r = filter.process(&mut self.eq_z[band][1], r);
+        }
+        for band in 0..N_BANDS {
+            let filter = self.band_eq[band];
+            l = filter.process(&mut self.band_z[band][0], l);
+            r = filter.process(&mut self.band_z[band][1], r);
         }
         (l, r)
     }

@@ -1,9 +1,11 @@
 use crate::meters::{self, Meters};
 use crate::spectrum::{self, Spectrum};
 use crate::vectorscope::{self, Vectorscope};
-use crate::{lerp, NeuralMasterParams, ReferenceTarget, Telemetry, HIST_LEN};
+use crate::{NeuralMasterParams, ReferenceTarget, Telemetry, HIST_LEN};
 use neural_master_dsp::tone::{CENTERS, N_BANDS};
-use neural_master_dsp::{Analyzer, ToneMeter, DEFAULT_TARGET_DB};
+use neural_master_dsp::{
+    bands_response_db, Analyzer, ToneMeter, DEFAULT_TARGET_DB,
+};
 use nih_plug::prelude::*;
 use nih_plug_egui::create_egui_editor;
 use nih_plug_egui::egui::{
@@ -825,31 +827,31 @@ fn eq_display(
     }
 
     let manual = [p.low_db.value(), p.mid_db.value(), p.high_db.value()];
-    let ai = [load(&t.ai_low), load(&t.ai_mid), load(&t.ai_high)];
-    let strength = if p.ai_assist.value() {
-        p.ai_strength.value()
-    } else {
-        0.0
-    };
+    // The fitted tone-target gains; the model itself no longer predicts EQ.
+    let fitted: [f32; N_BANDS] = std::array::from_fn(|k| load(&t.eq_bands[k]));
     let eq_bypassed = p.bypass.value() || p.bypass_eq.value();
-    let applied = if eq_bypassed {
-        [0.0; 3]
+    let bands = if eq_bypassed {
+        [0.0; N_BANDS]
     } else {
-        [0, 1, 2].map(|i| lerp(manual[i], ai[i], strength))
+        fitted
     };
-    let curve = |g: [f32; 3]| -> Vec<Pos2> {
+    // Total EQ = the user's three-band trim plus the fitted ten-band curve, both series
+    // cascades, so their dB responses add.
+    let curve = |g: [f32; 3], b: &[f32; N_BANDS]| -> Vec<Pos2> {
         (0..POINTS)
             .map(|i| {
                 let f = 20.0 * 1000f32.powf(i as f32 / (POINTS - 1) as f32);
                 pos2(
                     x(f),
-                    y(eq_db(f, g[0], g[1], g[2], sample_rate).clamp(-DB_RANGE, DB_RANGE)),
+                    y((eq_db(f, g[0], g[1], g[2], sample_rate)
+                        + bands_response_db(f, b, sample_rate))
+                    .clamp(-DB_RANGE, DB_RANGE)),
                 )
             })
             .collect()
     };
 
-    let applied_pts = curve(applied);
+    let applied_pts = curve(manual, &bands);
     if !eq_bypassed {
         painter.add(fill_between(
             &applied_pts,
@@ -859,16 +861,16 @@ fn eq_display(
             rect.height() * 0.45,
         ));
     }
-    if strength > 0.0 {
-        let ai_pts = curve(ai);
+    if bands.iter().any(|g| g.abs() > 0.05) {
+        let curve_pts = curve([0.0; 3], &bands);
         painter.extend(egui::Shape::dashed_line(
-            &ai_pts,
+            &curve_pts,
             Stroke::new(3.5_f32, AMBER.gamma_multiply(0.18)),
             5.0,
             4.0,
         ));
         painter.extend(egui::Shape::dashed_line(
-            &ai_pts,
+            &curve_pts,
             Stroke::new(1.3_f32, AMBER),
             5.0,
             4.0,
@@ -943,7 +945,8 @@ fn eq_display(
             painter.line_segment([pos2(rect.left(), hover.y), pos2(rect.right(), hover.y)], Stroke::new(1.0_f32, cross_col));
             let hf = inv_x(hover.x);
             let spec_db_at = SPEC_CEIL_DB - ((hover.y - rect.top()) / rect.height()) * (SPEC_CEIL_DB - SPEC_FLOOR_DB);
-            let eq_at = eq_db(hf, applied[0], applied[1], applied[2], sample_rate);
+            let eq_at = eq_db(hf, manual[0], manual[1], manual[2], sample_rate)
+                + bands_response_db(hf, &bands, sample_rate);
             let f_label = if hf >= 1000.0 {
                 format!("{:.2} kHz", hf / 1000.0)
             } else {
@@ -968,18 +971,15 @@ fn eq_display(
     painter.text(
         pos2(legend.right() + 10.0, legend.top()),
         Align2::LEFT_TOP,
-        "┅ AI SUGGESTION",
+        "┅ TONE TARGET",
         font,
         AMBER,
     );
 
-    let delta = |f: f32| {
-        eq_db(f, ai[0], ai[1], ai[2], sample_rate)
-            - eq_db(f, manual[0], manual[1], manual[2], sample_rate)
-    };
+    let delta = |f: f32| bands_response_db(f, &bands, sample_rate);
     ui.label(small(
         format!(
-            "AI DELTA   100 Hz {:+.1}   1 kHz {:+.1}   10 kHz {:+.1} dB     SPECTRUM dBFS (L) · EQ dB (R)",
+            "TONE DELTA 100 Hz {:+.1}   1 kHz {:+.1}   10 kHz {:+.1} dB     SPECTRUM dBFS (L) · EQ dB (R)",
             delta(100.0),
             delta(1000.0),
             delta(10_000.0)
@@ -988,7 +988,9 @@ fn eq_display(
     ));
 }
 
-/// Copies the AI settings into manual and zeroes strength.
+/// Copies the model's glue/width/gain staging into the manual controls and zeroes strength. The
+/// EQ knobs are left alone: tone is the fitted ten-band curve, which keeps following the
+/// measurement, so there is nothing to bake into three knobs.
 fn apply_ai(p: &NeuralMasterParams, t: &Telemetry, setter: &ParamSetter<'_>) {
     let set = |param: &FloatParam, value: f32| {
         setter.begin_set_parameter(param);
@@ -996,9 +998,6 @@ fn apply_ai(p: &NeuralMasterParams, t: &Telemetry, setter: &ParamSetter<'_>) {
         setter.end_set_parameter(param);
     };
     set(&p.input_db, load(&t.ai_input));
-    set(&p.low_db, load(&t.ai_low));
-    set(&p.mid_db, load(&t.ai_mid));
-    set(&p.high_db, load(&t.ai_high));
     set(&p.glue, load(&t.ai_glue));
     set(&p.width, load(&t.ai_width));
     set(&p.output_db, load(&t.ai_output) + load(&t.target_trim_db));
@@ -1908,7 +1907,7 @@ fn draw(
             } else {
                 ui.label(small("REF ERR", CRIMSON)).on_hover_text(ref_status);
             }
-            ui.label(small("MLP 11-24-24-7", DIM));
+            ui.label(small("MLP 11-24-24-4", DIM));
         });
     });
     ui.add_space(5.0);
@@ -1990,13 +1989,13 @@ fn draw(
                         ui.add_space(8.0);
                         ui.columns(3, |kcols| {
                             kcols[0].vertical_centered(|ui| {
-                                rotary_knob(ui, "k-low", "LOW", &p.low_db, ai_opt(load(&t.ai_low)), CYAN, true, 0.0, 44.0, byp, setter);
+                                rotary_knob(ui, "k-low", "LOW", &p.low_db, None, CYAN, true, 0.0, 44.0, byp, setter);
                             });
                             kcols[1].vertical_centered(|ui| {
-                                rotary_knob(ui, "k-mid", "MID", &p.mid_db, ai_opt(load(&t.ai_mid)), CYAN, true, 0.0, 44.0, byp, setter);
+                                rotary_knob(ui, "k-mid", "MID", &p.mid_db, None, CYAN, true, 0.0, 44.0, byp, setter);
                             });
                             kcols[2].vertical_centered(|ui| {
-                                rotary_knob(ui, "k-high", "HIGH", &p.high_db, ai_opt(load(&t.ai_high)), CYAN, true, 0.0, 44.0, byp, setter);
+                                rotary_knob(ui, "k-high", "HIGH", &p.high_db, None, CYAN, true, 0.0, 44.0, byp, setter);
                             });
                         });
                     },

@@ -10,7 +10,6 @@
 //! [`fit_eq_gains`] is for: it solves for the three filter gains that best explain the ten-band
 //! error instead of pretending the bands are independent.
 
-use crate::chain::eq_response_db;
 use std::f32::consts::TAU;
 
 pub const N_BANDS: usize = 10;
@@ -187,67 +186,82 @@ impl ToneMeter {
     }
 }
 
-/// Fit the three EQ gains (low, mid, high in dB) to a ten-band error.
+/// Fit the ten band gains (dB) to a ten-band error, for the ten peaking filters in the chain.
 ///
-/// Solves the weighted least-squares problem `min ||W (R g - e)||²` where each column of `R`
-/// is one filter's response at the ten band centres, with a small ridge so a single-band error
-/// cannot demand a huge gain. The result is clamped to ±[`MAX_MATCH_DB`].
-pub fn fit_eq_gains(error_db: &[f32; N_BANDS], sample_rate: f32) -> [f32; 3] {
-    let mut response = [[0.0f32; 3]; N_BANDS];
-    for k in 0..N_BANDS {
-        let f = CENTERS[k];
-        response[k] = [
-            eq_response_db(f, 1.0, 0.0, 0.0, sample_rate),
-            eq_response_db(f, 0.0, 1.0, 0.0, sample_rate),
-            eq_response_db(f, 0.0, 0.0, 1.0, sample_rate),
-        ];
+/// Solves the weighted least-squares problem `min ||W (R g - e)||²` where each column of `R` is
+/// one peaking filter's response at the ten band centres, with a small ridge so a single-band
+/// error cannot demand a huge gain. The result is clamped to ±[`MAX_MATCH_DB`].
+pub fn fit_band_gains(error_db: &[f32; N_BANDS], sample_rate: f32) -> [f32; N_BANDS] {
+    let mut response = [[0.0f32; N_BANDS]; N_BANDS];
+    for (k, row) in response.iter_mut().enumerate() {
+        for (j, value) in row.iter_mut().enumerate() {
+            *value = band_response_db(CENTERS[k], j, sample_rate);
+        }
     }
 
-    let mut a = [[0.0f32; 3]; 3];
-    let mut b = [0.0f32; 3];
+    let mut a = [[0.0f32; N_BANDS]; N_BANDS];
+    let mut b = [0.0f32; N_BANDS];
     for k in 0..N_BANDS {
         let w = BAND_WEIGHT[k];
-        for i in 0..3 {
+        for i in 0..N_BANDS {
             b[i] += w * response[k][i] * error_db[k];
-            for j in 0..3 {
+            for j in 0..N_BANDS {
                 a[i][j] += w * response[k][i] * response[k][j];
             }
         }
     }
-    let ridge = 0.02 * (a[0][0] + a[1][1] + a[2][2]) / 3.0;
+    let trace: f32 = (0..N_BANDS).map(|i| a[i][i]).sum();
+    let ridge = 0.02 * trace / N_BANDS as f32;
     for (i, row) in a.iter_mut().enumerate() {
         row[i] += ridge;
     }
 
-    solve3(a, b).map_or([0.0; 3], |g| {
-        std::array::from_fn(|i| g[i].clamp(-MAX_MATCH_DB, MAX_MATCH_DB))
+    solve(a, b).map_or([0.0; N_BANDS], |g| {
+        g.map(|gain| gain.clamp(-MAX_MATCH_DB, MAX_MATCH_DB))
     })
 }
 
-/// Cramer's rule for a 3x3 system; `None` when the matrix is numerically singular.
-fn solve3(a: [[f32; 3]; 3], b: [f32; 3]) -> Option<[f32; 3]> {
-    let det = det3(a);
-    if det.abs() < 1e-9 || !det.is_finite() {
-        return None;
-    }
-    let with_column = |c: usize| -> [[f32; 3]; 3] {
-        let mut m = a;
-        for (row, value) in b.iter().enumerate() {
-            m[row][c] = *value;
-        }
-        m
-    };
-    Some([
-        det3(with_column(0)) / det,
-        det3(with_column(1)) / det,
-        det3(with_column(2)) / det,
-    ])
+/// Magnitude response of band `j`'s peaking filter alone, in dB. Shares the coefficient maths
+/// with the chain through `chain::band_response_db`.
+fn band_response_db(f: f32, band: usize, sample_rate: f32) -> f32 {
+    crate::chain::band_response_db(f, band, sample_rate)
 }
 
-fn det3(m: [[f32; 3]; 3]) -> f32 {
-    m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
-        - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
-        + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
+/// Gaussian elimination with partial pivoting for a small dense system; `None` when the matrix
+/// is numerically singular.
+fn solve(mut a: [[f32; N_BANDS]; N_BANDS], mut b: [f32; N_BANDS]) -> Option<[f32; N_BANDS]> {
+    for col in 0..N_BANDS {
+        let pivot = (col..N_BANDS)
+            .max_by(|r1, r2| a[*r1][col].abs().total_cmp(&a[*r2][col].abs()))
+            .unwrap();
+        if !a[pivot][col].abs().is_finite() || a[pivot][col].abs() < 1e-9 {
+            return None;
+        }
+        a.swap(col, pivot);
+        b.swap(col, pivot);
+        for row in (col + 1)..N_BANDS {
+            let factor = a[row][col] / a[col][col];
+            if factor == 0.0 {
+                continue;
+            }
+            for j in col..N_BANDS {
+                a[row][j] -= factor * a[col][j];
+            }
+            b[row] -= factor * b[col];
+        }
+    }
+    let mut x = [0.0; N_BANDS];
+    for row in (0..N_BANDS).rev() {
+        let rhs: f32 = (row + 1..N_BANDS)
+            .map(|j| a[row][j] * x[j])
+            .sum::<f32>()
+            .clamp(-f32::MAX, f32::MAX);
+        x[row] = (b[row] - rhs) / a[row][row];
+        if !x[row].is_finite() {
+            return None;
+        }
+    }
+    Some(x)
 }
 
 #[cfg(test)]
@@ -331,39 +345,40 @@ mod tests {
 
     #[test]
     fn the_fit_recovers_a_known_gain_set() {
-        for gains in [[2.0, -1.0, 1.5], [-2.5, 0.0, 2.0], [0.5, 0.5, 0.5]] {
+        for gains in [
+            [2.0, -1.0, 1.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 0.0, 0.0, -2.5, 0.0, 2.0, 0.0, 0.0],
+            [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5],
+        ] {
             let error: [f32; N_BANDS] = std::array::from_fn(|k| {
-                gains[0] * eq_response_db(CENTERS[k], 1.0, 0.0, 0.0, SR)
-                    + gains[1] * eq_response_db(CENTERS[k], 0.0, 1.0, 0.0, SR)
-                    + gains[2] * eq_response_db(CENTERS[k], 0.0, 0.0, 1.0, SR)
+                (0..N_BANDS)
+                    .map(|j| gains[j] * band_response_db(CENTERS[k], j, SR))
+                    .sum()
             });
-            let fitted = fit_eq_gains(&error, SR);
-            for i in 0..3 {
-                assert!(
-                    (fitted[i] - gains[i]).abs() < 0.15,
-                    "{gains:?} -> {fitted:?}"
-                );
+            let fitted = fit_band_gains(&error, SR);
+            for (fitted, wanted) in fitted.iter().zip(gains) {
+                assert!((fitted - wanted).abs() < 0.15, "{gains:?} -> {fitted:?}");
             }
         }
     }
 
     #[test]
     fn a_zero_error_needs_no_correction() {
-        assert_eq!(fit_eq_gains(&[0.0; N_BANDS], SR), [0.0; 3]);
+        assert_eq!(fit_band_gains(&[0.0; N_BANDS], SR), [0.0; N_BANDS]);
     }
 
     #[test]
     fn a_single_band_spike_stays_inside_the_limit() {
         let mut error = [0.0; N_BANDS];
         error[3] = 24.0;
-        let gains = fit_eq_gains(&error, SR);
+        let gains = fit_band_gains(&error, SR);
         assert!(
             gains.iter().all(|g| g.abs() <= MAX_MATCH_DB + 1e-6),
             "{gains:?}"
         );
         assert!(
-            gains[0] > 0.0,
-            "a low-band excess should ask for low gain: {gains:?}"
+            gains[3] > 0.0,
+            "a 250 Hz excess should ask for gain there: {gains:?}"
         );
     }
 

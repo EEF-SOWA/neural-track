@@ -130,14 +130,19 @@ Built 2026-11-11, seen only in the headless render.
 
 - Drag a WAV onto the editor to measure its ten-band tone curve (first 60 s, same `ToneMeter` the
   audio thread runs) and load it as the target.
-- Header: `REF` pill toggles `ref_match`; the target shows as a ten-bar sparkline with the curve
-  and file name on hover; `×` clears it. A failed load shows `REF ERR` with the reason on hover.
-  With nothing loaded, `REF` matches the built-in master curve and the header draws that curve.
+- Header: `REF` pill toggles `ref_match` (**on by default** — with nothing loaded it matches the
+  built-in master curve, so the assistant works out of the box); the target shows as a ten-bar
+  sparkline with the curve and file name on hover; `×` clears it. A failed load shows `REF ERR`
+  with the reason on hover.
 - The live ten-band input curve is drawn as a bright line over the dim target bars, so the
   distance to the target is visible while the track plays. The curve reaches the GUI through
   `Telemetry::tone`, one atomic per band, updated every analysis step.
-- The fitted gains replace the model's EQ (±3 dB per band) while REF is on; glue, width and gain
-  staging still come from the model, and `AI Strength` blends the whole suggestion.
+- The fitted gains (±3 dB per band) drive the ten peaking bells in the chain while REF is on,
+  gated on the assistant rather than on strength. The EQ panel draws the correction as a dashed
+  amber curve over the applied total; the LOW/MID/HIGH chips show the fitted correction at
+  125 Hz / 1 kHz / 8 kHz, and the EQ knobs lost their AI halos because the model no longer
+  predicts them. APPLY AI bakes only glue/width/gain staging — there is nothing to bake into
+  three knobs.
 - The reference is saved with the session (curve and file name) and restored when the project is
   reopened.
 - Limits: no file dialog, drag-and-drop only; 60 s cap. The reader accepts

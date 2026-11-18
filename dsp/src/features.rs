@@ -9,7 +9,7 @@
 //! constants remain hand-set. See `docs/datasets.md` and `docs/model-report.md`.
 
 pub const N_FEATURES: usize = 11;
-pub const N_SETTINGS: usize = 7;
+pub const N_SETTINGS: usize = 4;
 
 /// Reference low/mid/high energy balance used by the teacher.
 pub const REFERENCE_BANDS: [f32; 3] = [0.33, 0.45, 0.22];
@@ -45,9 +45,6 @@ pub const FEATURE_MAX: [f32; N_FEATURES] = [
 
 pub const SETTING_MIN: [f32; N_SETTINGS] = [
     -12.0, // input_db
-    -6.0,  // low_db
-    -6.0,  // mid_db
-    -6.0,  // high_db
     0.0,   // glue
     0.7,   // width
     -6.0,  // output_db
@@ -55,9 +52,6 @@ pub const SETTING_MIN: [f32; N_SETTINGS] = [
 
 pub const SETTING_MAX: [f32; N_SETTINGS] = [
     12.0, // input_db
-    6.0,  // low_db
-    6.0,  // mid_db
-    6.0,  // high_db
     1.0,  // glue
     1.3,  // width
     6.0,  // output_db
@@ -106,14 +100,13 @@ impl Default for Features {
     }
 }
 
-/// The seven parameters the network predicts. `ceiling_db` is deliberately not predicted: a
-/// delivery ceiling is a user/spec decision, not a musical one.
+/// The four parameters the network predicts. Tone is not one of them: the ten-band target curve
+/// owns the EQ (see `tone::fit_band_gains`), because a measured curve beats a model that only
+/// sees three band ratios. `ceiling_db` is also deliberately not predicted: a delivery ceiling is
+/// a user/spec decision, not a musical one.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Settings {
     pub input_db: f32,
-    pub low_db: f32,
-    pub mid_db: f32,
-    pub high_db: f32,
     pub glue: f32,
     pub width: f32,
     pub output_db: f32,
@@ -123,9 +116,6 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             input_db: 0.0,
-            low_db: 0.0,
-            mid_db: 0.0,
-            high_db: 0.0,
             glue: 0.0,
             width: 1.0,
             output_db: 0.0,
@@ -193,15 +183,7 @@ impl Features {
 
 impl Settings {
     pub fn as_array(&self) -> [f32; N_SETTINGS] {
-        [
-            self.input_db,
-            self.low_db,
-            self.mid_db,
-            self.high_db,
-            self.glue,
-            self.width,
-            self.output_db,
-        ]
+        [self.input_db, self.glue, self.width, self.output_db]
     }
 
     pub fn normalized(&self) -> [f32; N_SETTINGS] {
@@ -220,12 +202,9 @@ impl Settings {
         }
         Self {
             input_db: raw[0],
-            low_db: raw[1],
-            mid_db: raw[2],
-            high_db: raw[3],
-            glue: raw[4],
-            width: raw[5],
-            output_db: raw[6],
+            glue: raw[1],
+            width: raw[2],
+            output_db: raw[3],
         }
     }
 
@@ -236,18 +215,17 @@ impl Settings {
         }
         *self = Self {
             input_db: raw[0],
-            low_db: raw[1],
-            mid_db: raw[2],
-            high_db: raw[3],
-            glue: raw[4],
-            width: raw[5],
-            output_db: raw[6],
+            glue: raw[1],
+            width: raw[2],
+            output_db: raw[3],
         };
     }
 }
 
 /// The reference mastering policy. Used offline to generate training labels and in tests; it is
-/// never called on the audio thread. All terms are pure scalar arithmetic.
+/// never called on the audio thread. All terms are pure scalar arithmetic. Tone is deliberately
+/// absent: the ten-band target curve is fitted from the measured spectrum at run time
+/// (`tone::fit_band_gains`), which a three-ratio feature vector cannot express.
 pub fn reference_master(f: &Features) -> Settings {
     // Move most of the way towards the loudness target, leaving headroom for the glue stage.
     // Gain slope and offset calibrated on MixCheck marginals: mixes sit 5.9 dB (median) below
@@ -256,16 +234,6 @@ pub fn reference_master(f: &Features) -> Settings {
     // for. n = 150,271 masters / 67,838 mixes (Zenodo 10.5281/zenodo.13683186).
     let loudness_error = f.target_lufs - f.loudness_db;
     let input_db = (0.82 * loudness_error - 0.5).clamp(-12.0, 12.0);
-
-    // Correct the tonal balance towards the reference curve. The mean is removed afterwards so
-    // the EQ section changes tone, not overall level.
-    let low = (REFERENCE_BANDS[0] - f.low_ratio) * 22.0;
-    let mid = (REFERENCE_BANDS[1] - f.mid_ratio) * 18.0;
-    let high = (REFERENCE_BANDS[2] - f.high_ratio) * 24.0 + (0.5 - f.centroid) * 2.0;
-    let mean = (low + mid + high) / 3.0;
-    let low_db = (low - mean).clamp(-6.0, 6.0);
-    let mid_db = (mid - mean).clamp(-6.0, 6.0);
-    let high_db = (high - mean).clamp(-6.0, 6.0);
 
     // Dense, low-crest material needs little glue; dynamic material benefits from more.
     let glue = ((f.crest_db - 8.0) / 12.0 * 0.8 + f.dynamics_db / 30.0).clamp(0.0, 1.0);
@@ -276,16 +244,13 @@ pub fn reference_master(f: &Features) -> Settings {
     // Trim the output so the predicted peak sits just under the limiter ceiling. Measured
     // masters ride their sample peak at the ceiling (median +0.2 dBFS, i.e. true-peak limited
     // into 0 dBFS), so the trim aims closer to the ceiling than a conservative -1 dB target and
-    // lets the lookahead limiter perform the final gain riding.
-    let eq_peak_allowance = 0.5 * low_db.max(mid_db).max(high_db).max(0.0);
-    let predicted_peak = f.peak_db + input_db + eq_peak_allowance;
+    // lets the lookahead limiter perform the final gain riding. The fixed allowance covers the
+    // tone stage's worst-case boost.
+    let predicted_peak = f.peak_db + input_db + 1.0;
     let output_db = (-0.6 - predicted_peak).clamp(-6.0, 6.0) * 0.7;
 
     Settings {
         input_db,
-        low_db,
-        mid_db,
-        high_db,
         glue,
         width,
         output_db,
@@ -329,7 +294,6 @@ mod tests {
         f.centroid = 0.5;
         let s = reference_master(&f);
         assert!(s.input_db.abs() < 1.1, "input {}", s.input_db);
-        assert!(s.low_db.abs() < 0.01 && s.mid_db.abs() < 0.01 && s.high_db.abs() < 0.01);
         assert!(s.glue.abs() < 0.01, "glue {}", s.glue);
         assert!((s.width - 1.0).abs() < 0.01);
     }
@@ -354,20 +318,5 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn reference_master_moves_a_bright_mix_down_and_a_dull_one_up() {
-        let mut bright = Features::default();
-        bright.high_ratio = 0.40;
-        bright.low_ratio = 0.20;
-        bright.mid_ratio = 0.40;
-        let mut dull = Features::default();
-        dull.high_ratio = 0.05;
-        dull.low_ratio = 0.50;
-        dull.mid_ratio = 0.45;
-        let (bright, dull) = (reference_master(&bright), reference_master(&dull));
-        assert!(bright.high_db < 0.0, "{bright:?}");
-        assert!(dull.high_db > 0.0, "{dull:?}");
     }
 }

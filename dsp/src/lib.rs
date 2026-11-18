@@ -20,11 +20,14 @@ pub mod tone;
 pub mod weights;
 
 pub use analysis::{integrated_lufs, Analyzer, LoudnessMeter};
-pub use chain::{eq_response_db, ChainParams, MasteringChain, LOOKAHEAD_SAMPLES};
+pub use chain::{
+    band_response_db, bands_response_db, eq_response_db, ChainParams, MasteringChain,
+    LOOKAHEAD_SAMPLES,
+};
 pub use features::{Features, Settings};
 pub use gain_match::{target_trim_step, GainMatch};
 pub use model::Model;
-pub use tone::{fit_eq_gains, ToneMeter, ToneProfile, DEFAULT_TARGET_DB, N_BANDS, MAX_MATCH_DB};
+pub use tone::{fit_band_gains, ToneMeter, ToneProfile, DEFAULT_TARGET_DB, N_BANDS, MAX_MATCH_DB};
 
 #[cfg(test)]
 mod integration {
@@ -60,23 +63,19 @@ mod integration {
         // This mix sits near the teacher's saturation limits, so use the holdout max-error
         // envelope from docs/model-report.md rather than the mean-error envelope.
         assert!((ai.input_db - teacher.input_db).abs() < 2.0, "{ai:?} vs {teacher:?}");
-        assert!((ai.high_db - teacher.high_db).abs() < 1.5, "{ai:?} vs {teacher:?}");
 
-        // Musically sensible directions for this material.
+        // Musically sensible directions for this material. Tone is the curve's job, not the
+        // model's, so only the glue/width/gain staging are checked here.
         assert!(ai.input_db > 2.0, "{ai:?}");
-        assert!(ai.low_db < 0.0, "{ai:?}");
-        assert!(ai.high_db > 0.0, "{ai:?}");
 
         let mut chain = MasteringChain::new(SR);
         chain.set_target(ChainParams {
             input_db: ai.input_db,
-            low_db: ai.low_db,
-            mid_db: ai.mid_db,
-            high_db: ai.high_db,
             output_db: ai.output_db,
             ceiling_db: -1.0,
             glue: ai.glue,
             width: ai.width,
+            ..ChainParams::default()
         });
         chain.reset();
 
@@ -114,7 +113,7 @@ mod integration {
         }
         let before = meter.integrated();
         let target = ToneProfile::from_db(DEFAULT_TARGET_DB);
-        let gains = fit_eq_gains(&before.error_to(&target), SR);
+        let gains = fit_band_gains(&before.error_to(&target), SR);
         assert!(
             gains.iter().any(|g| g.abs() > 0.5),
             "a tilted mix should need a correction: {gains:?}"
@@ -122,9 +121,7 @@ mod integration {
 
         let mut chain = MasteringChain::new(SR);
         chain.set_target(ChainParams {
-            low_db: gains[0],
-            mid_db: gains[1],
-            high_db: gains[2],
+            bands: gains,
             ceiling_db: 0.0,
             ..ChainParams::default()
         });

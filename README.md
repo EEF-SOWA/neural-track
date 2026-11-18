@@ -19,18 +19,21 @@ dependency.
 ## Signal flow
 
 ```
-input (stereo) ─┬─> Analyzer ─> 11 features ─> MLP (11-24-24-7) ─> 7 settings ─┐
-                │                                                              │
-                └─> input gain ─> 3-band EQ ─> glue comp ─> width ─> out gain ─> true-peak limiter
-                                      ▲                                          │
-                                      └── AI strength × (AI settings vs manual) ──┘
+input (stereo) ─┬─> Analyzer ──> 11 features ─> MLP (11-24-24-4) ─> glue · width · gain ─┐
+                │    └─> ToneMeter ─> 10 bands ─> fit to tone target ─> 10 band gains ────┤
+                │                                                                        │
+                └─> in gain ─> 3-band trim ─> 10-band curve ─> glue comp ─> width ─> out gain ─> true-peak limiter
+                      ▲ (manual)                                     ▲                       │
+                      └───── AI strength × (AI settings vs manual) ──┴───────────────────────┘
 ```
 
 Analysis reads the **pre-master** signal, so the inference loop has no feedback. Manual
 parameters and host automation stay authoritative: `AI Strength` is a crossfade between the
-manual controls and the network's recommendation. The EQ is a serial low shelf at 200 Hz, a mid
-bell at 900 Hz and a high shelf at 4 kHz. The delivery ceiling is a user parameter and is never
-predicted by the model.
+manual controls and the network's recommendation for glue, width and gain staging. Tone is
+different: the ten-band curve is fitted from the measured input towards the tone target (REF)
+and is gated on the assistant and REF, not on strength — it is a measurement, not a suggestion
+to crossfade. The manual EQ knobs are a trim on top of it. The delivery ceiling is a user
+parameter and is never predicted by the model.
 
 The output stage is a **true-peak lookahead limiter**: peaks are detected on a 4× windowed-sinc
 interpolated signal, and the audio is delayed 96 samples (2 ms at 48 kHz) while a gain envelope
@@ -44,11 +47,11 @@ While the assistant is on, the limiter runs even before the first suggestion.
 
 | Item | Value |
 |---|---|
-| Architecture | 11 → 24 → 24 → 7, tanh hidden layers, linear output |
-| Parameters | 1,063 f32 (~4.2 KiB) |
-| Cost | 1,008 multiply-adds, 5 inferences/second |
+| Architecture | 11 → 24 → 24 → 4, tanh hidden layers, linear output |
+| Parameters | 988 f32 (~3.9 KiB) |
+| Cost | 936 multiply-adds, 5 inferences/second |
 | Inputs | loudness, crest, low/mid/high energy ratios, dynamics, correlation, peak, transient density, centroid, target LUFS |
-| Outputs | input gain, low/mid/high EQ, glue amount, stereo width, output trim |
+| Outputs | input gain, glue amount, stereo width, output trim — tone is the ten-band curve's job |
 | Runtime | stack-only Rust, no BLAS / ONNX / allocation / network |
 
 Features and settings are mapped to `[-1, 1]` using the ranges in
@@ -77,7 +80,7 @@ Swap in weights trained on real mastered material by keeping the same six consta
 | ID | Control | Range | Default |
 |---|---|---|---|
 | `input` | Input gain | -24..+24 dB | 0 |
-| `low` / `mid` / `high` | Parallel EQ bands | -12..+12 dB | 0 |
+| `low` / `mid` / `high` | Three-band EQ trim (low shelf 200 Hz, bell 900 Hz, high shelf 4 kHz) on top of the tone curve | -12..+12 dB | 0 |
 | `glue` | Compressor amount | 0..100% | 0 |
 | `width` | Mid/side width; above 1x the low side fades to mono and negative correlation backs off the widening | 0..2x | 1 |
 | `output` | Output trim | -24..+24 dB | 0 |
@@ -88,7 +91,7 @@ Swap in weights trained on real mastered material by keeping the same six consta
 | `ai_hold` | Learn 10 s of the loudest passage, then hold the AI suggestion | on/off | off |
 | `bypass` | 10 ms crossfaded bypass | on/off | off |
 | `gain_match` | A/B loudness match (see below) | on/off | off |
-| `ref_match` | Match a ten-band tone target — a dropped reference master, or the built-in curve (see below) | on/off | off |
+| `ref_match` | Match a ten-band tone target — a dropped reference master, or the built-in curve (see below) | on/off | on |
 | `bypass_eq` / `bypass_dyn` / `bypass_img` / `bypass_max` | Per-module bypass: that module's controls and the AI suggestion for them become neutral (maximizer: output 0 dB, ceiling 0 dBFS) | on/off | off |
 
 The **DELIVERY** panel in the rail has three factory presets that set only what the model does not
@@ -105,7 +108,8 @@ Input gain, EQ and output trim are left alone: the model and the level loop own 
 
 With AI off and every control at its default the chain is a bit-exact wire, delayed by the
 96-sample lookahead (gain match is off by default). Enabling AI (the default) or moving any
-control engages the processing. Bypass uses a 10 ms crossfade.
+control engages the processing — with REF on (the default), that includes the fitted tone curve,
+which is why an enabled assistant is not a wire even at strength 0. Bypass uses a 10 ms crossfade.
 
 ### Gain match
 
@@ -121,26 +125,29 @@ between tracks. The editor shows the short-term levels, the active trim and a 30
 
 The assistant aims the input at a ten-band tone target. A `ToneMeter` (ten octave band-passes)
 runs on the same pre-master signal as the analyzer, and the difference between its curve and the
-target is fitted onto the three EQ bands by least squares, limited to ±3 dB per band.
+target is fitted onto **ten peaking filters** (one per octave band, Q √2) by ridge least squares,
+limited to ±3 dB per band. The model does not predict tone at all: a curve measured from the
+audio beats a network that only sees three band ratios, so the MLP covers only glue, width and
+gain staging.
 
 With no reference loaded the target is the built-in master curve — the median ten-band shape of
 the 143 SonicMaster masters in `data/sonicmaster`. Drop a mastered WAV onto the editor to replace
 it: the file is measured with the same meter (first 60 s), the header shows its curve, and `×`
 clears it back to the default. While `ref_match` is on, the header draws the target as dim bars
 with the live input curve as a bright line over them, so the gap is visible while the track plays.
-The fitted EQ **replaces** the model's EQ (glue, width and gain staging still come from the
-model), and `AI Strength` blends the result with the manual controls.
+The manual EQ knobs are a user trim on top of the fitted curve.
 
 The reference is saved with the session (curve and file name) and restored on reopen. There is no
-file dialog: drag and drop is the only loader. The actuator is still three wide bands, so a
-ten-band target is approximated rather than matched band for band.
+file dialog: drag and drop is the only loader. The actuator is ten octave peaking bells, so a
+ten-band target is matched band for band.
 
 Measured with `tone-match` (the EQ stage alone, no model, no limiter), fitting to a real master
-of the same song halves the band error: mean |band error| **1.05 → 0.53 dB**, worst band
-**4.19 → 2.71 dB** over the 11 pairs in `data/ozone`. Fitting an unmastered mix to the generic
-median curve is much weaker (**4.00 → 3.47 dB**): three filters cannot bridge an 18 dB tilt, and
-the fit saturates. Raising the clamp from ±3 to ±6 dB only moved those numbers to 3.32 and 0.48,
-so the limit is the filter shape, not the range.
+of the same song cuts the band error to a third: mean |band error| **1.05 → 0.42 dB**, worst band
+**4.19 → 2.21 dB** over the 11 pairs in `data/ozone` (the three-band fit it replaces managed only
+1.05 → 0.53 and 4.19 → 2.71). Fitting an unmastered mix to the generic median curve remains weak
+(**4.00 → 3.27 dB**): those mixes sit up to 18 dB away from a master's curve, every band clamps
+at ±3 dB, and no mastering EQ should chase that. Raising the clamp to ±6 dB moved the two numbers
+only to 3.13 and 0.41, so the clamp stays at ±3.
 
 ## Build and test
 
@@ -174,9 +181,9 @@ block them. A Developer ID signature and notarisation are required for distribut
 
 | Check | Result |
 |---|---|
-| `cargo test --workspace` | 86 passed, 0 failed (51 DSP + 29 plugin/editor + 6 trainer) |
+| `cargo test --workspace` | 85 passed, 0 failed (50 DSP + 29 plugin/editor + 6 trainer) |
 | `cargo clippy --workspace --all-targets` | clean, except an upstream `block v0.1.6` future-incompat notice |
-| `clap-validator validate "Neural Master.clap"` | 44 tests: **30 passed, 4 failed, 10 skipped** — unchanged after the ten-band target, the persisted reference and the new parameter |
+| `clap-validator validate "Neural Master.clap"` | 44 tests: **30 passed, 4 failed, 10 skipped** — unchanged after the ten-band actuator, the 4-output model and REF defaulting on |
 | Same validator on upstream `Crisp.clap` (same nih-plug rev) | 44 tests: **29 passed, 5 failed, 10 skipped** |
 | Standalone `--backend dummy`, 5 s | no panic, no `assert_process_allocs` abort |
 

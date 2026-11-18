@@ -9,7 +9,7 @@
 use nih_plug::prelude::*;
 use nih_plug_egui::EguiState;
 use neural_master_dsp::{
-    features::N_FEATURES, fit_eq_gains, target_trim_step, tone::N_BANDS, Analyzer, ChainParams,
+    features::N_FEATURES, fit_band_gains, target_trim_step, tone::N_BANDS, Analyzer, ChainParams,
     Features, GainMatch, MasteringChain, Model, Settings, ToneMeter, ToneProfile,
     DEFAULT_TARGET_DB, LOOKAHEAD_SAMPLES,
 };
@@ -170,6 +170,8 @@ pub struct Telemetry {
     pub learn_progress: AtomicF32,
     /// Live ten-band input shape in dB, the left-hand side of the reference match.
     pub tone: [AtomicF32; N_BANDS],
+    /// Fitted tone-target gains in dB, one per band — what the EQ stage is doing right now.
+    pub eq_bands: [AtomicF32; N_BANDS],
     /// Post-chain stereo samples for the GUI spectrum and vectorscope. One writer: the audio thread.
     scope_l: [AtomicF32; SCOPE_LEN],
     scope_r: [AtomicF32; SCOPE_LEN],
@@ -213,6 +215,7 @@ impl Default for Telemetry {
             target_unreachable: AtomicF32::new(0.0),
             learn_progress: AtomicF32::new(-1.0),
             tone: std::array::from_fn(|_| AtomicF32::new(0.0)),
+            eq_bands: std::array::from_fn(|_| AtomicF32::new(0.0)),
             hist_in: std::array::from_fn(|_| AtomicF32::new(-70.0)),
             hist_out: std::array::from_fn(|_| AtomicF32::new(-70.0)),
             hist_pos: AtomicUsize::new(0),
@@ -393,7 +396,7 @@ impl Default for NeuralMasterParams {
             ai_hold: BoolParam::new("AI Hold", false),
             bypass: BoolParam::new("Bypass", false),
             gain_match: BoolParam::new("Gain Match", false),
-            ref_match: BoolParam::new("Reference Match", false),
+            ref_match: BoolParam::new("Reference Match", true),
             bypass_eq: BoolParam::new("EQ Bypass", false),
             bypass_dyn: BoolParam::new("Dynamics Bypass", false),
             bypass_img: BoolParam::new("Imager Bypass", false),
@@ -473,27 +476,26 @@ impl NeuralMaster {
             ceiling_db: self.params.ceiling_db.value(),
             glue: self.params.glue.value(),
             width: self.params.width.value(),
+            ..ChainParams::default()
         }
     }
 
-    /// Replace the model's EQ with a tone-target fit. The ten-band error between `tone` and the
-    /// target (the loaded reference, or the built-in master curve) is fitted onto the three EQ
-    /// bands, limited to ±3 dB. Glue, width and gain staging still come from the model.
-    fn reference_matched(&self, mut ai: Settings, tone: &ToneProfile) -> Settings {
-        if !self.params.ref_match.value() || tone.is_flat() {
-            return ai;
+    /// The ten-band tone-target gains. The error between `tone` and the target — the loaded
+    /// reference, or the built-in master curve — is fitted onto the ten peaking filters, limited
+    /// to ±3 dB per band. The model no longer predicts tone at all: a measured curve beats a
+    /// network that only sees three band ratios. Gated on the assistant and REF being on, not on
+    /// strength, because it is a measurement rather than a suggestion to crossfade.
+    fn tone_bands(&self, tone: &ToneProfile) -> [f32; N_BANDS] {
+        if !self.params.ai_assist.value() || !self.params.ref_match.value() || tone.is_flat() {
+            return [0.0; N_BANDS];
         }
         let target = ToneProfile::from_db(self.reference.get().unwrap_or(DEFAULT_TARGET_DB));
-        let gains = fit_eq_gains(&tone.error_to(&target), self.tone.sample_rate());
-        ai.low_db = gains[0];
-        ai.mid_db = gains[1];
-        ai.high_db = gains[2];
-        ai.clamp_to_ranges();
-        ai
+        fit_band_gains(&tone.error_to(&target), self.tone.sample_rate())
     }
 
     /// Blend the manual controls and the network's recommendation. Called once per buffer so
-    /// manual/automation changes remain responsive even between inferences.
+    /// manual/automation changes remain responsive even between inferences. Tone is layered on
+    /// top of the manual knobs: the knobs are the user's trim, the curve is the measured engine.
     fn update_chain_target(&mut self) {
         let manual = self.manual_settings();
         let strength = if self.params.ai_assist.value() {
@@ -501,12 +503,13 @@ impl NeuralMaster {
         } else {
             0.0
         };
-        let ai = self.reference_matched(self.last_ai, &self.last_tone);
+        let ai = self.last_ai;
         let mut target = ChainParams {
             input_db: lerp(manual.input_db, ai.input_db, strength),
-            low_db: lerp(manual.low_db, ai.low_db, strength),
-            mid_db: lerp(manual.mid_db, ai.mid_db, strength),
-            high_db: lerp(manual.high_db, ai.high_db, strength),
+            low_db: manual.low_db,
+            mid_db: manual.mid_db,
+            high_db: manual.high_db,
+            bands: self.tone_bands(&self.last_tone),
             output_db: lerp(manual.output_db, ai.output_db, strength),
             ceiling_db: manual.ceiling_db,
             glue: lerp(manual.glue, ai.glue, strength),
@@ -515,6 +518,7 @@ impl NeuralMaster {
         let p = &self.params;
         if p.bypass_eq.value() {
             (target.low_db, target.mid_db, target.high_db) = (0.0, 0.0, 0.0);
+            target.bands = [0.0; N_BANDS];
         }
         if p.bypass_dyn.value() {
             (target.input_db, target.glue) = (0.0, 0.0);
@@ -568,11 +572,16 @@ impl NeuralMaster {
             Model::infer_settings(&features)
         };
         self.last_ai = ai;
-        let shown = self.reference_matched(ai, &self.last_tone);
+        let bands = self.tone_bands(&self.last_tone);
         t.set(&t.ai_input, ai.input_db);
-        t.set(&t.ai_low, shown.low_db);
-        t.set(&t.ai_mid, shown.mid_db);
-        t.set(&t.ai_high, shown.high_db);
+        // The EQ chips show the fitted tone correction at three anchor bands; the model itself
+        // no longer predicts tone.
+        t.set(&t.ai_low, bands[2]);
+        t.set(&t.ai_mid, bands[5]);
+        t.set(&t.ai_high, bands[8]);
+        for (field, db) in t.eq_bands.iter().zip(bands) {
+            t.set(field, db);
+        }
         t.set(&t.ai_glue, ai.glue);
         t.set(&t.ai_width, ai.width);
         t.set(&t.ai_output, ai.output_db);
@@ -859,25 +868,23 @@ mod tests {
         let mut plugin = NeuralMaster::default();
         plugin.last_ai = Settings {
             input_db: 6.0,
-            low_db: -2.0,
-            mid_db: 1.0,
-            high_db: 3.0,
             glue: 0.7,
             width: 1.2,
             output_db: -1.0,
         };
         plugin.update_chain_target();
         let t = plugin.chain.target();
-        // Default AI strength is 0.8, manual input is 0 dB.
+        // Default AI strength is 0.8, manual input is 0 dB. Tone is not blended at all: the
+        // manual knobs own it until REF fits a curve.
         assert!((t.input_db - 4.8).abs() < 1e-4, "{}", t.input_db);
-        assert!((t.low_db - -1.6).abs() < 1e-4, "{}", t.low_db);
         assert!((t.glue - 0.56).abs() < 1e-4, "{}", t.glue);
+        assert!((t.width - 1.16).abs() < 1e-4, "{}", t.width);
         // The delivery ceiling is never predicted by the model.
         assert!((t.ceiling_db + 1.0).abs() < 1e-4);
     }
 
     #[test]
-    fn reference_match_adds_a_bounded_eq_correction() {
+    fn the_tone_target_fits_bounded_bands() {
         let params = NeuralMasterParams {
             ref_match: BoolParam::new("", true),
             ..Default::default()
@@ -894,38 +901,40 @@ mod tests {
         bass_heavy.db[0] += 3.0;
         bass_heavy.db[1] += 3.0;
         bass_heavy.db[8] -= 3.0;
-        let ai = Settings {
-            low_db: 1.0,
-            mid_db: -1.0,
-            high_db: 0.0,
+        let out = plugin.tone_bands(&bass_heavy);
+        assert!(out[0] < 0.0 && out[1] < 0.0, "{out:?}");
+        assert!(out[8] > 0.0, "{out:?}");
+        assert!(
+            out.iter().all(|g| g.abs() <= neural_master_dsp::MAX_MATCH_DB + 1e-4),
+            "{out:?}"
+        );
+
+        // An exact match needs no correction, and a flat profile (silence) neither.
+        assert_eq!(plugin.tone_bands(&target), [0.0; N_BANDS]);
+        assert_eq!(plugin.tone_bands(&ToneProfile::FLAT), [0.0; N_BANDS]);
+
+        // REF off, or the assistant off, disables the curve entirely.
+        let off = NeuralMaster {
+            params: Arc::new(NeuralMasterParams {
+                ref_match: BoolParam::new("", false),
+                ..Default::default()
+            }),
             ..Default::default()
         };
-        let out = plugin.reference_matched(ai, &bass_heavy);
-        assert!(out.low_db < 0.0, "{}", out.low_db);
-        assert!(out.high_db > 0.0, "{}", out.high_db);
-        assert!(
-            out.low_db >= -neural_master_dsp::MAX_MATCH_DB - 1e-4
-                && out.high_db <= neural_master_dsp::MAX_MATCH_DB + 1e-4
-        );
-        // Tone comes from the curve; everything else still comes from the model.
-        assert_eq!(out.glue, ai.glue);
-        assert_eq!(out.width, ai.width);
-        assert_eq!(out.input_db, ai.input_db);
-        assert_eq!(out.output_db, ai.output_db);
-
-        // An exact match flattens the model's EQ instead of keeping its guess.
-        let matched = plugin.reference_matched(ai, &target);
-        assert_eq!([matched.low_db, matched.mid_db, matched.high_db], [0.0; 3]);
-
-        // Off by default, and no correction before the meter has seen audio.
-        let off = NeuralMaster::default();
-        assert_eq!(off.reference_matched(ai, &bass_heavy), ai, "off by default");
-        assert_eq!(plugin.reference_matched(ai, &ToneProfile::FLAT), ai);
+        assert_eq!(off.tone_bands(&bass_heavy), [0.0; N_BANDS]);
+        let no_assist = NeuralMaster {
+            params: Arc::new(NeuralMasterParams {
+                ai_assist: BoolParam::new("", false),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(no_assist.tone_bands(&bass_heavy), [0.0; N_BANDS]);
     }
 
     #[test]
     fn module_bypass_neutralises_only_its_own_controls() {
-        let ai = Settings { input_db: 6.0, low_db: -2.0, mid_db: 1.0, high_db: 3.0, glue: 0.7, width: 1.2, output_db: -1.0 };
+        let ai = Settings { input_db: 6.0, glue: 0.7, width: 1.2, output_db: -1.0 };
         let build = |eq, dyn_, img, max| {
             let params = NeuralMasterParams {
                 bypass_eq: BoolParam::new("", eq),

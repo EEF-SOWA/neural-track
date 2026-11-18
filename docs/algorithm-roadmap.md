@@ -206,34 +206,41 @@ kept here as history because the editor's drop-to-measure path started as this.
 - Removed 2026-11-18: `reference_eq_gains` is gone, `ReferenceTarget` carries a ten-band curve,
   and the editor measures dropped files with `ToneMeter` instead of the three-band analyzer.
 
-## Phase G: tonal-balance target (built 2026-11-18, three-band actuator)
+## Phase G: tonal-balance target (built 2026-11-18, ten-band actuator)
 
-Was: a three-band ratio match with a hand-set dB-per-ratio slope. Now the target is a measured
-ten-band curve.
+Was: a three-band ratio match with a hand-set dB-per-ratio slope. Now tone is measured, fitted
+onto ten filters, and the model no longer predicts EQ at all.
 
 - `dsp/src/tone.rs`: ten octave band-passes (Q 1.4, 31.5 Hz – 16 kHz), a profile normalised to
-  the band total and stored in dB, and `fit_eq_gains` — a ridge-regularised least-squares fit of
-  the ten-band error onto the three filter responses from `eq_response_db`, clamped to ±3 dB.
-- Default target: the median shape of the 143 SonicMaster masters, produced by
-  `cargo run -p neural-master-train -- tone-target data/sonicmaster`. The eleven Ozone masters in
-  `data/ozone/out` land within 3 dB of it on every band, so two corpora agree.
+  the band total and stored in dB, and `fit_band_gains` — a ridge-regularised least-squares fit
+  of the ten-band error onto the ten peaking-bell responses (`chain::band_response_db`), solved
+  by Gaussian elimination and clamped to ±3 dB.
+- `dsp/src/chain.rs`: the EQ is two series cascades — the user's three-band trim (shelf/bell/
+  shelf, unchanged knobs) and ten peaking bells (one per octave band, Q √2). Neutral coefficients
+  are identity, so the wire stays bit-exact. `ChainParams` gained `bands: [f32; 10]`.
+- The model shrank to 11 → 24 → 24 → 4 (input gain, glue, width, output trim; 988 weights) and
+  the weights were re-distilled from the teacher: holdout MSE 0.000343, MAE input 0.096 dB /
+  glue 0.0044 / width 0.0043 / output 0.120 dB. A network that only sees three band ratios
+  cannot express a ten-band curve, and the measured fit beats its 2.3–2.9 dB EQ error anyway.
+- `ref_match` defaults to **on**: with no reference loaded the target is the built-in master
+  curve, so the assistant works out of the box. The curve is gated on the assistant and REF, not
+  on strength — it is a measurement, not a suggestion to crossfade — and the manual knobs are a
+  trim on top of it.
 - The editor measures a dropped WAV with the same meter (first 60 s) and publishes the curve
-  through `ReferenceTarget`; the header draws it as a ten-bar sparkline and `×` clears it.
+  through `ReferenceTarget`; the header draws it as a ten-bar sparkline, the live input as a
+  bright line, and the fitted correction as a dashed amber curve in the EQ panel.
 - The reference is persisted with the session (`#[persist = "reference"]`, `v1|name|b0..b9`) and
   restored in `initialize`, so a reopened project keeps its target curve and file name.
-- While `ref_match` is on the fitted gains replace the model's EQ, so the two corrections cannot
-  stack; glue, width and gain staging still come from the model.
 - Tested: a tone lands in its own band, the fit recovers a known gain set within 0.15 dB, a
   single-band spike stays inside the limit, a bass-heavy synthetic mix moves measurably
   towards the target through the real chain, and the reference string round-trips (including a
   name with `|` and malformed input).
 - Measured on real audio with `tone-match` (the EQ stage alone, no model, no limiter): against a
-  human master of the same song the mean |band error| halves, 1.05 → 0.53 dB, and the worst band
-  drops 4.19 → 2.71 dB over the 11 pairs in `data/ozone`. Against the built-in median curve an
-  unmastered mix only moves 4.00 → 3.47 dB. Raising the clamp to ±6 dB moved those to 3.32 and
-  0.48, so the ceiling is the three-filter shape, not the range.
-- Not built: a ten-band actuator — the chain still has three filters, so a ten-band target is
-  approximated rather than matched band for band. No genre curves.
+  human master of the same song the mean |band error| drops to a third, 1.05 → 0.42 dB, and the
+  worst band 4.19 → 2.21 dB over the 11 pairs in `data/ozone`. Against the built-in median curve
+  an unmastered mix only moves 4.00 → 3.27 dB — those mixes sit up to 18 dB away from a master's
+  curve and every band clamps. A ±6 dB clamp only got 3.13 / 0.41, so the clamp stays at ±3.
+- Not built: genre curves.
 
 ## Phase H: imager (built 2026-11-18)
 
@@ -247,14 +254,14 @@ ten-band curve.
 
 ## Phase I: model and data (open-ended)
 
-- The real-data attempt (`docs/model-report-realdata-141.md`, 141 rows) has a holdout error of
-  2–4 dB per EQ band, against 0.1–0.2 dB for the synthetic teacher. That is too few rows and
-  noisy labels, not a model-size problem.
-- The 2026-11-17 rerun (936 rows over 143 songs, `data/realdata-report.md`) still reports EQ
-  MAE 2.3–2.7 dB. Its holdout was row-split in file order with about 7 rows per song, so that
-  figure leaked songs. The grouped rerun after Phase 0 (187 rows from 29 songs) gives MSE
-  0.247 and EQ MAE 2.3–2.9 dB: the leak was not the main cause, the labels are.
-- Before more training, decide whether Phase G makes it unnecessary.
+- The real-data attempt (`docs/model-report-realdata-141.md`, 141 rows) had a holdout error of
+  2–4 dB per EQ band. With tone moved out of the model (Phase G), the remaining four outputs
+  distilled from the synthetic teacher hold 0.10–0.12 dB MAE, so the question is whether
+  labelled data still beats the teacher for glue/width/gain staging.
+- The 2026-11-17 rerun (936 rows over 143 songs, `data/realdata-report.md`) reported EQ MAE
+  2.3–2.9 dB on a grouped holdout. Those rows carry seven-setting labels from before the
+  ten-band actuator; they are still readable (the trainer drops the three EQ columns) but the EQ
+  part of any retrain is now meaningless until `data/make_labels.py` regenerates them.
 - If it stays: thousands of mix/master pairs, labels fitted through the real chain, and scoring
   by the Phase A audio metrics instead of parameter error.
 

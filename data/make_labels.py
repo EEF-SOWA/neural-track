@@ -3,7 +3,7 @@
 
 Runs `neural-master-train fit` on every (degraded, master) WAV pair in
 data/sonicmaster/ and writes one row per pair to data/sonicmaster-labels.csv:
-11 measured input features + 7 chain settings fitted by coordinate descent.
+11 measured input features + 4 chain settings fitted by coordinate descent.
 
 Usage: python3 data/make_labels.py [workers]
 """
@@ -20,7 +20,7 @@ FIT_BIN = os.path.join(ROOT, "target", "release", "neural-master-train")
 
 HEADER = ("song,loudness_db,crest_db,low_ratio,mid_ratio,high_ratio,dynamics_db,correlation,"
           "peak_db,transient_density,centroid,target_lufs,"
-          "input_db,low_db,mid_db,high_db,glue,width,output_db")
+          "input_db,glue,width,output_db")
 
 
 def song_of(path: str) -> str:

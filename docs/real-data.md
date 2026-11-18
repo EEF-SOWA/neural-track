@@ -27,29 +27,30 @@ loudness_db,crest_db,low_ratio,mid_ratio,high_ratio,dynamics_db,correlation,peak
 -24.612505,4.296954,0.187185,0.805254,0.007561,0.366920,0.980060,-20.045601,0.008479,0.437131,-14.000000
 ```
 
-## 2. Append the seven labels
+## 2. Append the four labels
 
-Each row needs the settings used to master that mix, in the plugin's own units:
+Each row needs the settings the model predicts, in the plugin's own units. Tone is not one of
+them: the ten-band curve is fitted from the measured audio at run time, so EQ columns are
+neither predicted nor trained.
 
 | Column | Meaning | Valid range |
 |---|---|---|
 | `input_db` | Input gain | -12..12 dB |
-| `low_db` | Low EQ | -6..6 dB |
-| `mid_db` | Mid EQ | -6..6 dB |
-| `high_db` | High EQ | -6..6 dB |
 | `glue` | Compressor amount | 0..1 |
 | `width` | Stereo width | 0.7..1.3 |
 | `output_db` | Output trim | -6..6 dB |
 
-Full header (18 columns):
+Full header (15 columns):
 
 ```
-loudness_db,crest_db,low_ratio,mid_ratio,high_ratio,dynamics_db,correlation,peak_db,transient_density,centroid,target_lufs,input_db,low_db,mid_db,high_db,glue,width,output_db
+loudness_db,crest_db,low_ratio,mid_ratio,high_ratio,dynamics_db,correlation,peak_db,transient_density,centroid,target_lufs,input_db,glue,width,output_db
 ```
 
-An optional `song` column may come first (19 columns). The trainer then keeps every row of a
-song on the same side of the train/holdout split. Without it, rows are shuffled and split 4:1,
-so **add the song column or shuffle your rows** if they are grouped by source or genre.
+The old 18-column rows (with `low_db,mid_db,high_db` between `input_db` and `glue`) are still
+read; the trainer ignores the three EQ columns. An optional `song` column may come first (16
+columns, or 19 in the old layout). The trainer then keeps every row of a song on the same side
+of the train/holdout split. Without it, rows are shuffled and split 4:1, so **add the song
+column or shuffle your rows** if they are grouped by source or genre.
 
 ```
 song,loudness_db,...,output_db
@@ -66,15 +67,16 @@ The ceiling is deliberately not a label: it is a delivery specification, not a m
 ## 2b. Or derive labels automatically from an (input, master) audio pair
 
 When you have a degraded/pre-master recording *and* its reference master, `fit` derives the
-seven labels by coordinate descent: it renders the input through the actual runtime
-`MasteringChain` and searches for the settings whose output features best match the master's
-features (loudness and band balance weighted highest, small regularisation pull towards the
-teacher's proposal).
+four labels by coordinate descent: it fits the ten-band curve from the input towards the
+master's measured curve once, then renders the input through the actual runtime
+`MasteringChain` and searches for glue/width/gain settings whose output features best match the
+master's features (loudness and band balance weighted highest, small regularisation pull
+towards the teacher's proposal).
 
 ```bash
 cargo build --release -p neural-master-train
 ./target/release/neural-master-train fit input.wav reference_master.wav
-# stderr: cost <initial> -> <final>;  stdout: header + one full 18-column CSV row
+# stderr: cost <initial> -> <final>;  stdout: header + one full 15-column CSV row
 ```
 
 - Fit window: leading 8 s (≈3 s per pair in release). Ground-truth features are measured over
