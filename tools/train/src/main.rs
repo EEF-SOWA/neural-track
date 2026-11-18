@@ -827,6 +827,8 @@ struct Rendered {
     trim: f32,
     /// Final assistant clip amount.
     clip: f32,
+    /// Mean multiband gain reduction per band after the first 5 s (dB).
+    mb_gr: [f32; 3],
     unreachable_steps: usize,
 }
 
@@ -839,9 +841,17 @@ fn render_signal(
     target: f32,
     strength: f32,
     ref_match: bool,
+    mb_amount: f32,
 ) -> Rendered {
     let mut engine = Engine::new(sr);
-    let controls = Controls { ai_strength: strength, target_lufs: target, ref_match, ..Controls::default() };
+    let controls = Controls {
+        manual: ChainParams { mb_amount, ..ChainParams::default() },
+        ai_strength: strength,
+        target_lufs: target,
+        ref_match,
+        ..Controls::default()
+    };
+    let (mut mb_sum, mut mb_n) = ([0.0f64; 3], 0usize);
     let settle = (sr * 5.0) as usize;
     let (mut lo, mut hi) = ([f32::MAX; N_SETTINGS], [f32::MIN; N_SETTINGS]);
     let (mut blo, mut bhi) = ([f32::MAX; N_BANDS], [f32::MIN; N_BANDS]);
@@ -853,6 +863,12 @@ fn render_signal(
         }
         let f = engine.process(l, r);
         out.push([f.wet.0, f.wet.1]);
+        if i >= settle {
+            for (s, g) in mb_sum.iter_mut().zip(engine.chain.multiband_gains_db()) {
+                *s += g as f64;
+            }
+            mb_n += 1;
+        }
         if f.analysed {
             unreachable += engine.unreachable as usize;
             if i >= settle {
@@ -878,6 +894,7 @@ fn render_signal(
         clamps: engine.chain.clamp_count(),
         trim: engine.target_trim,
         clip: engine.ai_clip,
+        mb_gr: mb_sum.map(|s| (s / mb_n.max(1) as f64) as f32),
         unreachable_steps: unreachable,
     }
 }
@@ -887,11 +904,11 @@ fn peak_db(frames: &[[f32; 2]]) -> f32 {
     20.0 * (peak + 1e-9).log10()
 }
 
-/// `render [--target LUFS] [--strength 0..1] [--out DIR] [mix.wav ...]`: one metrics row per
+/// `render [--target LUFS] [--strength 0..1] [--mb 0..1] [--out DIR] [mix.wav ...]`: one metrics row per
 /// signal. Without WAV paths it uses the built-in pink-noise set.
 fn render_command(args: &[String]) -> Result<(), String> {
-    let (mut target, mut strength, mut out_dir, mut paths, mut ref_match) =
-        (-14.0f32, 0.8f32, None, vec![], true);
+    let (mut target, mut strength, mut out_dir, mut paths, mut ref_match, mut mb) =
+        (-14.0f32, 0.8f32, None, vec![], true, 0.0f32);
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let mut value = || it.next().ok_or(format!("{a} needs a value"));
@@ -899,6 +916,7 @@ fn render_command(args: &[String]) -> Result<(), String> {
             "--target" => target = value()?.parse().map_err(|_| "bad --target")?,
             "--strength" => strength = value()?.parse().map_err(|_| "bad --strength")?,
             "--ref-match" => ref_match = value()?.parse().map_err(|_| "bad --ref-match")?,
+            "--mb" => mb = value()?.parse().map_err(|_| "bad --mb")?,
             "--out" => out_dir = Some(value()?.clone()),
             _ => paths.push(a.clone()),
         }
@@ -922,7 +940,7 @@ fn render_command(args: &[String]) -> Result<(), String> {
         "signal", "in", "out", "miss", "peak", "clamps", "dIn", "dEQ", "dOut", "trim", "OOR", "clip"
     );
     for (name, sr, frames) in &signals {
-        let r = render_signal(frames, *sr, target, strength, ref_match);
+        let r = render_signal(frames, *sr, target, strength, ref_match, mb);
         let (lin, lout) = (integrated_lufs(frames, *sr), integrated_lufs(&r.out, *sr));
         let w = r.wander;
         println!(
@@ -940,6 +958,10 @@ fn render_command(args: &[String]) -> Result<(), String> {
             r.unreachable_steps,
             r.clip,
         );
+        if mb > 0.0 {
+            let g = r.mb_gr;
+            println!("    multiband mean GR low {:.2} / mid {:.2} / high {:.2} dB", g[0], g[1], g[2]);
+        }
         if let Some(dir) = &out_dir {
             let file = std::path::Path::new(name).file_stem().map_or(name.clone(), |s| s.to_string_lossy().into());
             write_wav(&format!("{dir}/{}.wav", file.replace(' ', "_")), &r.out, *sr)?;
@@ -1726,7 +1748,7 @@ fn group_key(stem: &str) -> String {
 type StageFn<'a> = Box<dyn FnMut(&(f32, f32)) + 'a>;
 
 /// Per-stage cost of the runtime path on synthetic stereo material. The chain is measured with
-/// every stage engaged (EQ, ten tone bells, glue, width, clipper, limiter), which is the worst case.
+/// every stage engaged (EQ, ten tone bells, multiband, glue, width, clipper, limiter), which is the worst case.
 fn profile_command(args: &[String]) -> Result<(), String> {
     use std::time::Instant;
     let seconds: f32 = args
@@ -1787,6 +1809,7 @@ fn profile_command(args: &[String]) -> Result<(), String> {
         glue: 0.4,
         width: 1.2,
         clip: 0.5,
+        mb_amount: 0.5,
     };
 
     let mut chain = MasteringChain::new(sr);
@@ -2135,7 +2158,7 @@ mod tests {
     #[test]
     fn render_at_zero_strength_is_a_wire_and_measures_the_whole_signal() {
         let (name, frames) = synthetic_set().swap_remove(1); // steady pink, x0.3
-        let r = render_signal(&frames, 48_000.0, -14.0, 0.0, false);
+        let r = render_signal(&frames, 48_000.0, -14.0, 0.0, false, 0.0);
         let lag = neural_master_dsp::LATENCY_SAMPLES;
         assert!(r.out[..lag].iter().all(|f| *f == [0.0, 0.0]));
         assert!(

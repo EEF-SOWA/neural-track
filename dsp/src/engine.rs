@@ -299,6 +299,7 @@ impl Engine {
             glue: lerp(manual.glue, ai.glue, strength),
             width: lerp(manual.width, ai.width, strength),
             clip: manual.clip,
+            mb_amount: manual.mb_amount,
         };
         // Like the target trim, the clip loop is not crossfaded: it only ever adds clipping.
         if strength > 0.0 {
@@ -309,7 +310,7 @@ impl Engine {
             target.bands = [0.0; N_BANDS];
         }
         if c.bypass_dyn {
-            (target.input_db, target.glue) = (0.0, 0.0);
+            (target.input_db, target.glue, target.mb_amount) = (0.0, 0.0, 0.0);
         }
         if c.bypass_img {
             target.width = 1.0;
@@ -491,6 +492,7 @@ mod tests {
             let mut e = Engine::new(48_000.0);
             e.last_ai = Settings { input_db: 6.0, glue: 0.7, width: 1.2, output_db: -1.0 };
             e.set_controls(&Controls {
+                manual: ChainParams { mb_amount: 0.6, clip: 0.4, ..ChainParams::default() },
                 bypass_eq,
                 bypass_dyn,
                 bypass_img,
@@ -502,6 +504,8 @@ mod tests {
         let t = build(true, false, false, false);
         assert_eq!((t.low_db, t.mid_db, t.high_db), (0.0, 0.0, 0.0));
         assert!(t.input_db > 4.0 && t.glue > 0.5 && t.width > 1.1 && t.output_db < 0.0, "{t:?}");
+        assert!(t.mb_amount > 0.5 && t.clip > 0.3, "{t:?}");
+        assert_eq!(build(false, true, false, false).mb_amount, 0.0);
         assert!(build(true, true, true, true).is_unity());
         assert_eq!(build(false, false, false, true).ceiling_db, 0.0);
     }

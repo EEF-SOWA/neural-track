@@ -2201,7 +2201,7 @@ fn draw(
                 module(
                     &mut cols[1],
                     "DYNAMICS",
-                    "Input drive into the RMS glue compressor.",
+                    "Input drive, a three-band compressor (split at 150 Hz and 3 kHz) and the RMS glue compressor.",
                     VIOLET,
                     &p.bypass_dyn,
                     setter,
@@ -2209,12 +2209,15 @@ fn draw(
                         ui.set_min_height(MODULE_H);
                         let byp = p.bypass_dyn.value();
                         ui.add_space(6.0);
-                        ui.columns(2, |kcols| {
+                        ui.columns(3, |kcols| {
                             kcols[0].vertical_centered(|ui| {
-                                rotary_knob(ui, "k-in", "INPUT", &p.input_db, ai_opt(load(&t.ai_input)), VIOLET, true, 0.0, 52.0, byp, setter);
+                                rotary_knob(ui, "k-in", "INPUT", &p.input_db, ai_opt(load(&t.ai_input)), VIOLET, true, 0.0, 44.0, byp, setter);
                             });
                             kcols[1].vertical_centered(|ui| {
-                                rotary_knob(ui, "k-glue", "GLUE", &p.glue, ai_opt(load(&t.ai_glue)), VIOLET, false, 0.0, 52.0, byp, setter);
+                                rotary_knob(ui, "k-mb", "MULTI", &p.mb_amount, None, VIOLET, false, 0.0, 44.0, byp, setter);
+                            });
+                            kcols[2].vertical_centered(|ui| {
+                                rotary_knob(ui, "k-glue", "GLUE", &p.glue, ai_opt(load(&t.ai_glue)), VIOLET, false, 0.0, 44.0, byp, setter);
                             });
                         });
                     },

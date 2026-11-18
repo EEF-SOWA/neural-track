@@ -20,6 +20,7 @@ pub mod engine;
 pub mod features;
 pub mod gain_match;
 pub mod model;
+pub mod multiband;
 pub mod tone;
 pub mod weights;
 

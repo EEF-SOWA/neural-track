@@ -307,6 +307,9 @@ pub struct NeuralMasterParams {
     pub high_db: FloatParam,
     #[id = "glue"]
     pub glue: FloatParam,
+    /// Three-band compressor before the glue.
+    #[id = "mb_amount"]
+    pub mb_amount: FloatParam,
     #[id = "width"]
     pub width: FloatParam,
     #[id = "output"]
@@ -372,6 +375,9 @@ impl Default for NeuralMasterParams {
             )
             .with_value_to_string(formatters::v2s_f32_percentage(0))
             .with_string_to_value(formatters::s2v_f32_percentage()),
+            mb_amount: FloatParam::new("Multiband", 0.0, FloatRange::Linear { min: 0.0, max: 1.0 })
+                .with_value_to_string(formatters::v2s_f32_percentage(0))
+                .with_string_to_value(formatters::s2v_f32_percentage()),
             width: FloatParam::new("Width", 1.0, FloatRange::Linear { min: 0.0, max: 2.0 }),
             output_db: db_param("Output", -24.0, 24.0, 0.0),
             ceiling_db: db_param("Ceiling", -12.0, 0.0, -1.0),
@@ -452,6 +458,7 @@ impl NeuralMaster {
                 glue: p.glue.value(),
                 width: p.width.value(),
                 clip: p.clip.value(),
+                mb_amount: p.mb_amount.value(),
                 ..ChainParams::default()
             },
             ai_assist: p.ai_assist.value(),
