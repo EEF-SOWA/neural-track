@@ -23,9 +23,9 @@ mod spectrum;
 mod vectorscope;
 
 const BYPASS_FADE_MS: f32 = 10.0;
-/// Stereo samples kept for the GUI spectrum and vectorscope (power of two). The GUI reads the
-/// newest 4096 of them.
-const SCOPE_LEN: usize = 8192;
+/// Stereo samples kept for the GUI spectrum and vectorscope (power of two): twice the spectrum's
+/// longest window, so a host block cannot overwrite the window being read.
+pub(crate) const SCOPE_LEN: usize = 2 * spectrum::MAX_FFT;
 /// Loudness history points, one per analysis interval: 150 x 200 ms = 30 s.
 const HIST_LEN: usize = 150;
 /// Tone target for the reference match: the ten-band shape of a master the user loaded, or the
@@ -117,17 +117,26 @@ pub struct Telemetry {
     /// Set by the editor to restart the mix check and the integrated meter.
     pub mix_reset: AtomicBool,
     /// Post-chain stereo samples for the GUI spectrum and vectorscope. One writer: the audio thread.
-    scope_l: [AtomicF32; SCOPE_LEN],
-    scope_r: [AtomicF32; SCOPE_LEN],
+    scope_l: Box<[AtomicF32; SCOPE_LEN]>,
+    scope_r: Box<[AtomicF32; SCOPE_LEN]>,
     scope_pos: AtomicUsize,
     /// Pre-chain (input) stereo samples for the input spectrum. One writer: the audio thread.
-    scope_in_l: [AtomicF32; SCOPE_LEN],
-    scope_in_r: [AtomicF32; SCOPE_LEN],
+    scope_in_l: Box<[AtomicF32; SCOPE_LEN]>,
+    scope_in_r: Box<[AtomicF32; SCOPE_LEN]>,
     scope_in_pos: AtomicUsize,
     /// Short-term loudness history of the dry input and of the processed signal.
     hist_in: [AtomicF32; HIST_LEN],
     hist_out: [AtomicF32; HIST_LEN],
     hist_pos: AtomicUsize,
+}
+
+/// A zeroed ring built on the heap: as an array temporary it would put 256 KB on the stack.
+fn ring() -> Box<[AtomicF32; SCOPE_LEN]> {
+    let ring: Box<[AtomicF32]> = (0..SCOPE_LEN).map(|_| AtomicF32::new(0.0)).collect();
+    match ring.try_into() {
+        Ok(ring) => ring,
+        Err(_) => unreachable!("built with SCOPE_LEN elements"),
+    }
 }
 
 impl Default for Telemetry {
@@ -152,11 +161,11 @@ impl Default for Telemetry {
             ai_output: AtomicF32::new(0.0),
             ai_active: AtomicF32::new(0.0),
             sample_rate: AtomicF32::new(48_000.0),
-            scope_l: std::array::from_fn(|_| AtomicF32::new(0.0)),
-            scope_r: std::array::from_fn(|_| AtomicF32::new(0.0)),
+            scope_l: ring(),
+            scope_r: ring(),
             scope_pos: AtomicUsize::new(0),
-            scope_in_l: std::array::from_fn(|_| AtomicF32::new(0.0)),
-            scope_in_r: std::array::from_fn(|_| AtomicF32::new(0.0)),
+            scope_in_l: ring(),
+            scope_in_r: ring(),
             scope_in_pos: AtomicUsize::new(0),
             st_in: AtomicF32::new(-70.0),
             st_out: AtomicF32::new(-70.0),

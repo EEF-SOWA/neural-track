@@ -736,8 +736,9 @@ fn eq_display(
 ) {
     const DB_RANGE: f32 = 15.0;
     const POINTS: usize = 96;
-    const SPEC_FLOOR_DB: f32 = -90.0;
-    const SPEC_CEIL_DB: f32 = -10.0;
+    // Band power: five SonicMaster masters sit around -25..-40 per 1/6 octave, peaking near -9.
+    const SPEC_FLOOR_DB: f32 = -84.0;
+    const SPEC_CEIL_DB: f32 = -6.0;
     let sample_rate = load(&t.sample_rate).max(8_000.0);
 
     let (rect, canvas_resp) =
