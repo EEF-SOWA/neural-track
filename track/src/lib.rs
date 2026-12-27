@@ -108,7 +108,7 @@ impl Drop for NeuralTrackSend {
 impl Plugin for NeuralTrackSend {
     const NAME: &'static str = "Neural Track Send";
     const VENDOR: &'static str = "EON Audio";
-    const URL: &'static str = "https://github.com/eefsowa-source/neural-track";
+    const URL: &'static str = "https://github.com/EEF-SOWA/neural-track";
     const EMAIL: &'static str = "hello@eon.audio";
     const VERSION: &'static str = env!("CARGO_PKG_VERSION");
 

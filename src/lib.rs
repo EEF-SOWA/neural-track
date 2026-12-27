@@ -593,7 +593,7 @@ fn flush_subnormal(x: f32) -> f32 {
 impl Plugin for NeuralTrack {
     const NAME: &'static str = "Neural Track";
     const VENDOR: &'static str = "EON Audio";
-    const URL: &'static str = "https://github.com/eefsowa-source/neural-track";
+    const URL: &'static str = "https://github.com/EEF-SOWA/neural-track";
     const EMAIL: &'static str = "hello@eon.audio";
     const VERSION: &'static str = env!("CARGO_PKG_VERSION");
 

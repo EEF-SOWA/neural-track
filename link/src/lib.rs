@@ -1,7 +1,7 @@
 //! Shared slot table between Neural Track Send instances and Neural Track.
 //!
 //! Each plugin bundle is its own dylib, so a process-wide static is not shared between them; a
-//! POSIX shared-memory object is, in one host process or across sandboxed ones. The table is
+//! POSIX shared-memory object (a named file mapping on Windows) is, in one host process or across sandboxed ones. The table is
 //! fixed size and every field is an atomic, so the audio thread only stores into mapped memory.
 //! Mapping happens in `activate`, never on the audio thread.
 //!
@@ -10,6 +10,7 @@
 //! heartbeat is older than [`STALE_MS`] belongs to an instance that died without releasing it
 //! (a crash, a host that never deactivated it); readers skip it and a new track may take it over.
 
+#[cfg(unix)]
 use std::ffi::CString;
 use std::io;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -149,6 +150,32 @@ impl Table {
 /// A mapping of the shared table. Opening allocates and makes syscalls: not on the audio thread.
 pub struct Link {
     table: *mut Table,
+    #[cfg(windows)]
+    handle: *mut std::ffi::c_void,
+}
+
+#[cfg(windows)]
+mod win {
+    use std::ffi::c_void;
+
+    pub const PAGE_READWRITE: u32 = 0x04;
+    pub const FILE_MAP_WRITE: u32 = 0x02;
+    pub const INVALID_HANDLE_VALUE: *mut c_void = -1isize as *mut c_void;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        pub fn CreateFileMappingW(
+            file: *mut c_void,
+            attributes: *const c_void,
+            protect: u32,
+            size_high: u32,
+            size_low: u32,
+            name: *const u16,
+        ) -> *mut c_void;
+        pub fn MapViewOfFile(handle: *mut c_void, access: u32, offset_high: u32, offset_low: u32, len: usize) -> *mut c_void;
+        pub fn UnmapViewOfFile(ptr: *const c_void) -> i32;
+        pub fn CloseHandle(handle: *mut c_void) -> i32;
+    }
 }
 
 // The mapping is only ever accessed through atomics.
@@ -156,6 +183,47 @@ unsafe impl Send for Link {}
 unsafe impl Sync for Link {}
 
 impl Link {
+    #[cfg(windows)]
+    pub fn open(name: &str) -> io::Result<Self> {
+        let name = name.trim_start_matches('/');
+        if name.contains('\0') {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let wide: Vec<u16> = format!("Local\\{name}\0").encode_utf16().collect();
+        let len = std::mem::size_of::<Table>();
+        // SAFETY: the name is NUL-terminated and outlives the call; every result is checked.
+        unsafe {
+            // Backed by the page file, so a fresh object is zero-filled. Opens an existing one.
+            let handle = win::CreateFileMappingW(
+                win::INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                win::PAGE_READWRITE,
+                0,
+                len as u32,
+                wide.as_ptr(),
+            );
+            if handle.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            let ptr = win::MapViewOfFile(handle, win::FILE_MAP_WRITE, 0, 0, len);
+            if ptr.is_null() {
+                let e = io::Error::last_os_error();
+                win::CloseHandle(handle);
+                return Err(e);
+            }
+            let link = Self { table: ptr.cast(), handle };
+            // Whoever comes first writes the magic, so an opener never sees the creator's half-done setup.
+            let t = link.table();
+            let _ = t.magic.compare_exchange(0, MAGIC, Ordering::AcqRel, Ordering::Acquire);
+            t.version.store(1, Ordering::Release);
+            if t.magic.load(Ordering::Acquire) != MAGIC {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "not a Neural Track link table"));
+            }
+            Ok(link)
+        }
+    }
+
+    #[cfg(unix)]
     pub fn open(name: &str) -> io::Result<Self> {
         let cname = CString::new(name).map_err(|_| io::ErrorKind::InvalidInput)?;
         let len = std::mem::size_of::<Table>();
@@ -214,13 +282,25 @@ impl Link {
 impl Drop for Link {
     fn drop(&mut self) {
         // SAFETY: unmaps exactly what `open` mapped.
+        #[cfg(unix)]
         unsafe {
             libc::munmap(self.table.cast(), std::mem::size_of::<Table>());
+        }
+        // SAFETY: unmaps and closes exactly what `open` created.
+        #[cfg(windows)]
+        unsafe {
+            win::UnmapViewOfFile(self.table.cast());
+            win::CloseHandle(self.handle);
         }
     }
 }
 
+/// Windows removes the object with its last handle.
+#[cfg(windows)]
+pub fn unlink(_name: &str) {}
+
 /// Remove the shared object's name. Existing mappings stay valid; tests only.
+#[cfg(unix)]
 pub fn unlink(name: &str) {
     if let Ok(c) = CString::new(name) {
         // SAFETY: a plain libc call on a valid C string.
