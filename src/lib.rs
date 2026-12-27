@@ -1,5 +1,5 @@
 #![allow(semicolon_in_expressions_from_non_local_macros, clippy::field_reassign_with_default)]
-//! Neural Master -- an AI-assisted mastering plugin built on nice-plug.
+//! Neural Track -- an AI-assisted mastering plugin built on nice-plug.
 //!
 //! The "AI" is a small MLP compiled into the binary. Every 200 ms the plugin measures the input
 //! signal, runs inference on the audio thread (no allocation, no network) and blends the result
@@ -8,10 +8,11 @@
 
 use nice_plug::{editor::dpi::LogicalSize, prelude::*};
 use nice_plug_egui::{EguiEditor, EguiEditorState, RepaintNotifier};
-use neural_master_dsp::{
+use neural_track_dsp::{
     diagnose::{diagnose, MAX_FINDINGS, MIN_INTERVALS},
     engine::{Controls, Engine},
     tone::N_BANDS,
+    chain::{EQ_HIGH_HZ, EQ_LOW_HZ, EQ_MID_HZ, EQ_MID_Q},
     ChainParams, LATENCY_SAMPLES,
 };
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
@@ -296,7 +297,7 @@ pub fn decode_reference(text: &str) -> Option<(String, [f32; N_BANDS])> {
 }
 
 #[derive(Params)]
-pub struct NeuralMasterParams {
+pub struct NeuralTrackParams {
     #[id = "input"]
     pub input_db: FloatParam,
     #[id = "low"]
@@ -305,6 +306,15 @@ pub struct NeuralMasterParams {
     pub mid_db: FloatParam,
     #[id = "high"]
     pub high_db: FloatParam,
+    /// Low shelf corner, mid bell centre and width, high shelf corner of the manual EQ.
+    #[id = "low_freq"]
+    pub low_freq: FloatParam,
+    #[id = "mid_freq"]
+    pub mid_freq: FloatParam,
+    #[id = "mid_q"]
+    pub mid_q: FloatParam,
+    #[id = "high_freq"]
+    pub high_freq: FloatParam,
     /// Brief 2-8 kHz cuts on moments harsher than masters get.
     #[id = "dyn_tone"]
     pub dyn_tone: FloatParam,
@@ -358,20 +368,37 @@ pub struct NeuralMasterParams {
     pub editor_zoom: Arc<Mutex<f32>>,
 }
 
+/// A frequency on a log-like scale, shown as Hz or kHz.
+fn hz_param(name: &'static str, min: f32, max: f32, default: f32) -> FloatParam {
+    FloatParam::new(name, default, FloatRange::Skewed { min, max, factor: FloatRange::skew_factor(-2.0) })
+        .with_value_to_string(formatters::v2s_f32_hz_then_khz(1))
+        .with_string_to_value(formatters::s2v_f32_hz_then_khz())
+}
+
 fn db_param(name: &'static str, min: f32, max: f32, default: f32) -> FloatParam {
     FloatParam::new(name, default, FloatRange::Linear { min, max })
         .with_unit(" dB")
         .with_step_size(0.1)
 }
 
-impl Default for NeuralMasterParams {
+impl Default for NeuralTrackParams {
     fn default() -> Self {
         Self {
             input_db: db_param("Input", -24.0, 24.0, 0.0),
             low_db: db_param("Low shelf", -12.0, 12.0, 0.0),
             mid_db: db_param("Mid", -12.0, 12.0, 0.0),
             high_db: db_param("High shelf", -12.0, 12.0, 0.0),
+            low_freq: hz_param("Low Freq", 20.0, 1_000.0, EQ_LOW_HZ),
+            mid_freq: hz_param("Mid Freq", 40.0, 16_000.0, EQ_MID_HZ),
+            mid_q: FloatParam::new(
+                "Mid Q",
+                EQ_MID_Q,
+                FloatRange::Skewed { min: 0.2, max: 6.0, factor: FloatRange::skew_factor(-1.5) },
+            )
+            .with_step_size(0.01),
+            high_freq: hz_param("High Freq", 1_000.0, 20_000.0, EQ_HIGH_HZ),
             dyn_tone: FloatParam::new("Dynamic EQ", 0.0, FloatRange::Linear { min: 0.0, max: 1.0 })
+                .with_unit("%")
                 .with_value_to_string(formatters::v2s_f32_percentage(0))
                 .with_string_to_value(formatters::s2v_f32_percentage()),
             glue: FloatParam::new(
@@ -379,15 +406,20 @@ impl Default for NeuralMasterParams {
                 0.0,
                 FloatRange::Linear { min: 0.0, max: 1.0 },
             )
+            .with_unit("%")
             .with_value_to_string(formatters::v2s_f32_percentage(0))
             .with_string_to_value(formatters::s2v_f32_percentage()),
             mb_amount: FloatParam::new("Multiband", 0.0, FloatRange::Linear { min: 0.0, max: 1.0 })
+                .with_unit("%")
                 .with_value_to_string(formatters::v2s_f32_percentage(0))
                 .with_string_to_value(formatters::s2v_f32_percentage()),
-            width: FloatParam::new("Width", 1.0, FloatRange::Linear { min: 0.0, max: 2.0 }),
+            width: FloatParam::new("Width", 1.0, FloatRange::Linear { min: 0.0, max: 2.0 })
+                .with_unit("x")
+                .with_value_to_string(formatters::v2s_f32_rounded(2)),
             output_db: db_param("Output", -24.0, 24.0, 0.0),
             ceiling_db: db_param("Ceiling", -12.0, 0.0, -1.0),
             clip: FloatParam::new("Clip", 0.0, FloatRange::Linear { min: 0.0, max: 1.0 })
+                .with_unit("%")
                 .with_value_to_string(formatters::v2s_f32_percentage(0))
                 .with_string_to_value(formatters::s2v_f32_percentage()),
             ai_assist: BoolParam::new("AI Assist", true),
@@ -396,6 +428,7 @@ impl Default for NeuralMasterParams {
                 0.8,
                 FloatRange::Linear { min: 0.0, max: 1.0 },
             )
+            .with_unit("%")
             .with_value_to_string(formatters::v2s_f32_percentage(0))
             .with_string_to_value(formatters::s2v_f32_percentage()),
             target_lufs: db_param("Target LUFS", -24.0, -8.0, -14.0),
@@ -413,8 +446,8 @@ impl Default for NeuralMasterParams {
     }
 }
 
-pub struct NeuralMaster {
-    params: Arc<NeuralMasterParams>,
+pub struct NeuralTrack {
+    params: Arc<NeuralTrackParams>,
     editor_state: Arc<EguiEditorState>,
     repaint_notifier: RepaintNotifier,
     telemetry: Arc<Telemetry>,
@@ -431,10 +464,10 @@ pub struct NeuralMaster {
     was_playing: bool,
 }
 
-impl Default for NeuralMaster {
+impl Default for NeuralTrack {
     fn default() -> Self {
         Self {
-            params: Arc::new(NeuralMasterParams::default()),
+            params: Arc::new(NeuralTrackParams::default()),
             editor_state: EguiEditorState::from_size(LogicalSize::new(editor::SIZE.0, editor::SIZE.1), 1.0),
             repaint_notifier: RepaintNotifier::new(),
             telemetry: Arc::new(Telemetry::default()),
@@ -450,7 +483,7 @@ impl Default for NeuralMaster {
     }
 }
 
-impl NeuralMaster {
+impl NeuralTrack {
     fn controls(&self) -> Controls {
         let p = &self.params;
         Controls {
@@ -459,6 +492,10 @@ impl NeuralMaster {
                 low_db: p.low_db.value(),
                 mid_db: p.mid_db.value(),
                 high_db: p.high_db.value(),
+                low_hz: p.low_freq.value(),
+                mid_hz: p.mid_freq.value(),
+                mid_q: p.mid_q.value(),
+                high_hz: p.high_freq.value(),
                 output_db: p.output_db.value(),
                 ceiling_db: p.ceiling_db.value(),
                 glue: p.glue.value(),
@@ -553,11 +590,11 @@ fn flush_subnormal(x: f32) -> f32 {
     }
 }
 
-impl Plugin for NeuralMaster {
-    const NAME: &'static str = "Neural Master";
-    const VENDOR: &'static str = "Sungha";
-    const URL: &'static str = "https://example.com/neural-master";
-    const EMAIL: &'static str = "contact@example.com";
+impl Plugin for NeuralTrack {
+    const NAME: &'static str = "Neural Track";
+    const VENDOR: &'static str = "EON Audio";
+    const URL: &'static str = "https://github.com/eefsowa-source/neural-track";
+    const EMAIL: &'static str = "hello@eon.audio";
     const VERSION: &'static str = env!("CARGO_PKG_VERSION");
 
     const AUDIO_IO_LAYOUTS: &'static [AudioIOLayout] = &[AudioIOLayout {
@@ -568,7 +605,7 @@ impl Plugin for NeuralMaster {
 
     const SAMPLE_ACCURATE_AUTOMATION: bool = false;
 
-    type Editor = EguiEditor<editor::NeuralMasterEditor>;
+    type Editor = EguiEditor<editor::NeuralTrackEditor>;
     type SysExMessage = ();
     type BackgroundTask = ();
 
@@ -577,6 +614,21 @@ impl Plugin for NeuralMaster {
     }
 
     fn editor(&mut self, _async_executor: AsyncExecutor<Self>) -> Option<Self::Editor> {
+        // The layout is fixed, so the editor scales instead of reflowing. Open at the size the
+        // last session was left at; the editor then derives its zoom from the real window size.
+        let zoom = self
+            .params
+            .editor_zoom
+            .lock()
+            .map(|z| z.clamp(editor::ZOOM_RANGE.0, editor::ZOOM_RANGE.1))
+            .unwrap_or(1.0);
+        self.editor_state = EguiEditorState::from_size(
+            LogicalSize::new(
+                editor::SIZE.0 * zoom as f64,
+                editor::SIZE.1 * zoom as f64,
+            ),
+            1.0,
+        );
         editor::create(
             self.params.clone(),
             self.telemetry.clone(),
@@ -694,8 +746,8 @@ impl Plugin for NeuralMaster {
     }
 }
 
-impl ClapPlugin for NeuralMaster {
-    const CLAP_ID: &'static str = "com.sungha.neural-master";
+impl ClapPlugin for NeuralTrack {
+    const CLAP_ID: &'static str = "com.eonaudio.neural-track";
     const CLAP_DESCRIPTION: Option<&'static str> =
         Some("On-device neural mastering assistant with EQ, glue, width and ceiling");
     const CLAP_MANUAL_URL: Option<&'static str> = Some(Self::URL);
@@ -711,8 +763,8 @@ impl ClapPlugin for NeuralMaster {
     ];
 }
 
-impl Vst3Plugin for NeuralMaster {
-    const VST3_CLASS_ID: [u8; 16] = *b"NeuralMaster0001";
+impl Vst3Plugin for NeuralTrack {
+    const VST3_CLASS_ID: [u8; 16] = *b"EonNeuralTrack01";
     const VST3_SUBCATEGORIES: &'static [Vst3SubCategory] = &[
         Vst3SubCategory::Fx,
         Vst3SubCategory::Mastering,
@@ -722,8 +774,8 @@ impl Vst3Plugin for NeuralMaster {
     ];
 }
 
-nice_export_clap!(NeuralMaster);
-nice_export_vst3!(NeuralMaster);
+nice_export_clap!(NeuralTrack);
+nice_export_vst3!(NeuralTrack);
 
 #[cfg(test)]
 mod tests {
@@ -737,7 +789,7 @@ mod tests {
     /// reach telemetry on every analysis step.
     #[test]
     fn the_input_tone_curve_reaches_telemetry() {
-        let mut plugin = NeuralMaster::default();
+        let mut plugin = NeuralTrack::default();
         for i in 0..96_000 {
             let s = sine(i, 0.2);
             plugin.engine.tone.process(s, s);
@@ -757,7 +809,7 @@ mod tests {
     /// reset from the editor must clear it.
     #[test]
     fn the_mix_check_reaches_telemetry_and_resets() {
-        let mut plugin = NeuralMaster::default();
+        let mut plugin = NeuralTrack::default();
         plugin.engine.set_controls(&plugin.controls());
         for i in 0..48_000 * 11 {
             let s = sine(i, 0.2);
@@ -768,7 +820,7 @@ mod tests {
         let t = &plugin.telemetry;
         assert_eq!(Telemetry::get(&t.mix_progress), 1.0);
         let first = t.mix_codes[0].load(Ordering::Relaxed);
-        assert!(neural_master_dsp::diagnose::Code::from_u8((first >> 8) as u8).is_some(), "{first}");
+        assert!(neural_track_dsp::diagnose::Code::from_u8((first >> 8) as u8).is_some(), "{first}");
         assert!(Telemetry::get(&t.out_integrated) > -40.0);
 
         plugin.engine.reset_mix();
@@ -781,7 +833,7 @@ mod tests {
     /// `Controls::default()` is what `render` runs, so it has to be the plugin's default state.
     #[test]
     fn default_params_are_the_default_controls() {
-        assert_eq!(NeuralMaster::default().controls(), Controls::default());
+        assert_eq!(NeuralTrack::default().controls(), Controls::default());
     }
 
     #[test]

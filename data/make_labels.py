@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Generate the real-data label CSV for Neural Master.
+"""Generate the real-data label CSV for Neural Track.
 
-Runs `neural-master-train fit` on every (degraded, master) WAV pair in
+Runs `neural-track-train fit` on every (degraded, master) WAV pair in
 data/sonicmaster/ and writes one row per pair to data/sonicmaster-labels.csv:
 11 measured input features + 4 chain settings fitted by coordinate descent.
 
@@ -16,7 +16,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 PAIR_DIR = os.path.join(HERE, "sonicmaster")
 OUT_CSV = os.path.join(HERE, "sonicmaster-labels.csv")
-FIT_BIN = os.path.join(ROOT, "target", "release", "neural-master-train")
+FIT_BIN = os.path.join(ROOT, "target", "release", "neural-track-train")
 
 HEADER = ("song,loudness_db,crest_db,low_ratio,mid_ratio,high_ratio,dynamics_db,correlation,"
           "peak_db,transient_density,centroid,target_lufs,"

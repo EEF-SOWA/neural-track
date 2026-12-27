@@ -1,7 +1,7 @@
 use nice_plug::prelude::*;
 
-use neural_master::NeuralMaster;
+use neural_track::NeuralTrack;
 
 fn main() {
-    nice_export_standalone::<NeuralMaster>();
+    nice_export_standalone::<NeuralTrack>();
 }

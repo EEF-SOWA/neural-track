@@ -56,10 +56,11 @@ fn db_to_gain(db: f32) -> f32 {
 }
 
 /// Three-band EQ corner/centre frequencies and the mid bell width.
-const EQ_LOW_HZ: f32 = 200.0;
-const EQ_MID_HZ: f32 = 900.0;
-const EQ_HIGH_HZ: f32 = 4_000.0;
-const EQ_MID_Q: f32 = 0.7;
+/// Default corner and centre frequencies and mid Q of the manual three-band EQ.
+pub const EQ_LOW_HZ: f32 = 200.0;
+pub const EQ_MID_HZ: f32 = 900.0;
+pub const EQ_HIGH_HZ: f32 = 4_000.0;
+pub const EQ_MID_Q: f32 = 0.7;
 
 /// Q of the ten tone-target bells. One bell per octave band, and a peaking filter whose
 /// bandwidth is one octave has Q = f0/(f0·(√2−1/√2)) = √2, matching the meter's band split.
@@ -144,23 +145,19 @@ fn peaking(db: f32, cos: f32, sin: f32, q: f32) -> Biquad {
     )
 }
 
-fn eq_filters(
-    low_db: f32,
-    mid_db: f32,
-    high_db: f32,
-    sample_rate: f32,
-) -> [Biquad; 3] {
+fn eq_filters(p: &ChainParams, sample_rate: f32) -> [Biquad; 3] {
     let coeffs = |f: f32| {
-        let w = TAU * f / sample_rate;
+        // Kept under Nyquist, so a high corner set for 48 kHz stays stable at 44.1 kHz.
+        let w = TAU * f.min(sample_rate * 0.45) / sample_rate;
         (w.cos(), w.sin())
     };
-    let (lc, ls) = coeffs(EQ_LOW_HZ);
-    let (mc, ms) = coeffs(EQ_MID_HZ);
-    let (hc, hs) = coeffs(EQ_HIGH_HZ);
+    let (lc, ls) = coeffs(p.low_hz);
+    let (mc, ms) = coeffs(p.mid_hz);
+    let (hc, hs) = coeffs(p.high_hz);
     [
-        low_shelf(low_db, lc, ls),
-        peaking(mid_db, mc, ms, EQ_MID_Q),
-        high_shelf(high_db, hc, hs),
+        low_shelf(p.low_db, lc, ls),
+        peaking(p.mid_db, mc, ms, p.mid_q),
+        high_shelf(p.high_db, hc, hs),
     ]
 }
 
@@ -191,18 +188,12 @@ fn biquad_db(filter: &Biquad, w: f32) -> f32 {
     10.0 * mag2.max(1e-20).log10()
 }
 
-/// Magnitude response of the manual three-band EQ at `f`, in dB.
-pub fn eq_response_db(
-    f: f32,
-    low_db: f32,
-    mid_db: f32,
-    high_db: f32,
-    sample_rate: f32,
-) -> f32 {
+/// Magnitude response of the manual three-band EQ in `p` at `f`, in dB.
+pub fn eq_response_db(f: f32, p: &ChainParams, sample_rate: f32) -> f32 {
     let nyquist = sample_rate * 0.5;
     let f = f.clamp(1.0, (nyquist - 1.0).max(1.0));
     let w = TAU * f / sample_rate;
-    eq_filters(low_db, mid_db, high_db, sample_rate)
+    eq_filters(p, sample_rate)
         .iter()
         .map(|filter| biquad_db(filter, w))
         .sum()
@@ -275,6 +266,11 @@ pub struct ChainParams {
     pub low_db: f32,
     pub mid_db: f32,
     pub high_db: f32,
+    /// Low shelf corner, mid bell centre and width, high shelf corner.
+    pub low_hz: f32,
+    pub mid_hz: f32,
+    pub mid_q: f32,
+    pub high_hz: f32,
     /// Tone-target gains in dB, one per octave band. The reference match fits these; the manual
     /// knobs above are a separate trim the user owns.
     pub bands: [f32; N_BANDS],
@@ -297,6 +293,10 @@ impl Default for ChainParams {
             low_db: 0.0,
             mid_db: 0.0,
             high_db: 0.0,
+            low_hz: EQ_LOW_HZ,
+            mid_hz: EQ_MID_HZ,
+            mid_q: EQ_MID_Q,
+            high_hz: EQ_HIGH_HZ,
             bands: [0.0; N_BANDS],
             output_db: 0.0,
             ceiling_db: -1.0,
@@ -409,6 +409,8 @@ pub struct MasteringChain {
     g_out: f32,
     ceiling: f32,
     last_db: [f32; 6],
+    /// EQ frequencies and Q the coefficients were last built for.
+    last_shape: [f32; 4],
 
     /// Three serial biquads (low shelf, mid bell, high shelf) and their state per channel.
     eq: [Biquad; 3],
@@ -461,6 +463,8 @@ pub struct MasteringChain {
     clipper: Clipper,
     multiband: Multiband,
     dyn_tone: DynTone,
+    /// The last sample took the unity wire, which skips the color stages.
+    was_unity: bool,
 }
 
 impl Default for MasteringChain {
@@ -496,6 +500,7 @@ impl MasteringChain {
             g_out: 1.0,
             ceiling: db_to_gain(target.ceiling_db),
             last_db: [f32::NAN; 6],
+            last_shape: [f32::NAN; 4],
             eq: [Biquad::IDENTITY; 3],
             eq_z: [[[0.0; 2]; 2]; 3],
             band_eq: [Biquad::IDENTITY; N_BANDS],
@@ -533,6 +538,7 @@ impl MasteringChain {
             clipper: Clipper::new(),
             multiband: Multiband::new(sample_rate),
             dyn_tone: DynTone::new(sample_rate),
+            was_unity: false,
         };
         this.prepare(sample_rate);
         this
@@ -569,6 +575,7 @@ impl MasteringChain {
         self.multiband.prepare(sr);
         self.dyn_tone.prepare(sr);
         self.last_db = [f32::NAN; 6];
+        self.last_shape = [f32::NAN; 4];
         self.refresh_gains();
         self.reset();
     }
@@ -608,6 +615,10 @@ impl MasteringChain {
             low_db: p.low_db.clamp(-12.0, 12.0),
             mid_db: p.mid_db.clamp(-12.0, 12.0),
             high_db: p.high_db.clamp(-12.0, 12.0),
+            low_hz: p.low_hz.clamp(20.0, 1_000.0),
+            mid_hz: p.mid_hz.clamp(40.0, 16_000.0),
+            mid_q: p.mid_q.clamp(0.2, 6.0),
+            high_hz: p.high_hz.clamp(1_000.0, 20_000.0),
             bands: p.bands.map(|b| b.clamp(-12.0, 12.0)),
             output_db: p.output_db.clamp(-24.0, 24.0),
             ceiling_db: p.ceiling_db.clamp(-12.0, 0.0),
@@ -693,13 +704,14 @@ impl MasteringChain {
                 }
             }
         }
+        let shape = [self.cur.low_hz, self.cur.mid_hz, self.cur.mid_q, self.cur.high_hz];
+        // 0.2 % steps: well under a semitone, and a sweep still rebuilds smoothly.
+        if shape.iter().zip(self.last_shape).any(|(v, last)| !last.is_finite() || (v / last - 1.0).abs() > 0.002) {
+            self.last_shape = shape;
+            eq_dirty = true;
+        }
         if eq_dirty {
-            self.eq = eq_filters(
-                self.cur.low_db,
-                self.cur.mid_db,
-                self.cur.high_db,
-                self.sample_rate,
-            );
+            self.eq = eq_filters(&self.cur, self.sample_rate);
         }
         let mut bands_dirty = false;
         for (i, band) in self.cur.bands.iter().enumerate() {
@@ -756,10 +768,15 @@ impl MasteringChain {
         if !self.settled {
             let t = self.target;
             let c = &mut self.cur;
+            let before = *c;
             c.input_db += self.a_smooth * (t.input_db - c.input_db);
             c.low_db += self.a_smooth * (t.low_db - c.low_db);
             c.mid_db += self.a_smooth * (t.mid_db - c.mid_db);
             c.high_db += self.a_smooth * (t.high_db - c.high_db);
+            c.low_hz += self.a_smooth * (t.low_hz - c.low_hz);
+            c.mid_hz += self.a_smooth * (t.mid_hz - c.mid_hz);
+            c.mid_q += self.a_smooth * (t.mid_q - c.mid_q);
+            c.high_hz += self.a_smooth * (t.high_hz - c.high_hz);
             c.output_db += self.a_smooth * (t.output_db - c.output_db);
             c.ceiling_db += self.a_smooth * (t.ceiling_db - c.ceiling_db);
             c.glue += self.a_slow * (t.glue - c.glue);
@@ -775,6 +792,10 @@ impl MasteringChain {
                 && (t.low_db - c.low_db).abs() < SETTLE_DB
                 && (t.mid_db - c.mid_db).abs() < SETTLE_DB
                 && (t.high_db - c.high_db).abs() < SETTLE_DB
+                && (t.low_hz - c.low_hz).abs() < SETTLE_DB
+                && (t.mid_hz - c.mid_hz).abs() < SETTLE_DB
+                && (t.mid_q - c.mid_q).abs() < SETTLE_DB
+                && (t.high_hz - c.high_hz).abs() < SETTLE_DB
                 && (t.output_db - c.output_db).abs() < SETTLE_DB
                 && (t.ceiling_db - c.ceiling_db).abs() < SETTLE_DB
                 && (t.glue - c.glue).abs() < SETTLE_DB
@@ -783,7 +804,10 @@ impl MasteringChain {
                 && (t.mb_amount - c.mb_amount).abs() < SETTLE_DB
                 && (t.dyn_tone - c.dyn_tone).abs() < SETTLE_DB
                 && c.bands.iter().zip(t.bands).all(|(a, b)| (b - a).abs() < SETTLE_DB);
-            if near {
+            // The f32 one-pole stops moving short of the target once each step rounds to zero
+            // (1.7e-4 dB short of +3 dB, 1.4 Hz short of 20 kHz), so a sample where nothing moved
+            // has settled too.
+            if near || *c == before {
                 *c = t;
                 self.settled = true;
             }
@@ -799,6 +823,12 @@ impl MasteringChain {
             && self.target.is_unity()
             && self.cur.is_unity()
             && self.lim_gain > 0.999;
+        // The wire skips the color stages, so they restart cold instead of resuming mid-state.
+        if unity && !self.was_unity {
+            self.multiband.reset();
+            self.dyn_tone.reset();
+        }
+        self.was_unity = unity;
         let (out_l, out_r) = if unity {
             (l, r)
         } else {
@@ -1404,21 +1434,49 @@ mod tests {
         assert!(peak < 0.12, "anti-correlated side was still widened: {peak}");
     }
 
+    /// A moved control must settle again, or the chain smooths on every sample forever. Large
+    /// values (+3 dB, 20 kHz) stall short of an absolute tolerance in f32.
+    #[test]
+    fn moved_controls_settle_at_every_rate() {
+        for sr in [48_000.0, 192_000.0] {
+            let mut c = MasteringChain::new(sr);
+            for high_hz in [20_000.0, EQ_HIGH_HZ] {
+                c.set_target(ChainParams { high_db: 3.0, high_hz, glue: 0.7, ..ChainParams::default() });
+                for _ in 0..sr as usize * 2 {
+                    c.process(0.1, 0.1);
+                }
+                assert!(c.settled, "{sr} Hz, {high_hz}: still smoothing at {:?}", c.cur);
+                assert_eq!(c.cur, c.target);
+            }
+        }
+    }
+
     #[test]
     fn eq_response_matches_the_biquad_shelves_and_bell() {
         let sr = 48_000.0;
-        assert!(eq_response_db(1_000.0, 0.0, 0.0, 0.0, sr).abs() < 1e-3);
-        assert!((eq_response_db(20.0, 6.0, 0.0, 0.0, sr) - 6.0).abs() < 0.5);
-        assert!(eq_response_db(10_000.0, 6.0, 0.0, 0.0, sr).abs() < 0.5);
-        assert!((eq_response_db(900.0, 0.0, 6.0, 0.0, sr) - 6.0).abs() < 0.5);
-        assert!(eq_response_db(20.0, 0.0, 6.0, 0.0, sr).abs() < 1.0);
-        assert!((eq_response_db(15_000.0, 0.0, 0.0, 6.0, sr) - 6.0).abs() < 0.5);
-        assert!(eq_response_db(20.0, 0.0, 0.0, 6.0, sr).abs() < 0.5);
+        let eq = |low_db, mid_db, high_db| ChainParams { low_db, mid_db, high_db, ..ChainParams::default() };
+        assert!(eq_response_db(1_000.0, &eq(0.0, 0.0, 0.0), sr).abs() < 1e-3);
+        assert!((eq_response_db(20.0, &eq(6.0, 0.0, 0.0), sr) - 6.0).abs() < 0.5);
+        assert!(eq_response_db(10_000.0, &eq(6.0, 0.0, 0.0), sr).abs() < 0.5);
+        assert!((eq_response_db(900.0, &eq(0.0, 6.0, 0.0), sr) - 6.0).abs() < 0.5);
+        assert!(eq_response_db(20.0, &eq(0.0, 6.0, 0.0), sr).abs() < 1.0);
+        assert!((eq_response_db(15_000.0, &eq(0.0, 0.0, 6.0), sr) - 6.0).abs() < 0.5);
+        assert!(eq_response_db(20.0, &eq(0.0, 0.0, 6.0), sr).abs() < 0.5);
+
+        // Moving the bell moves the peak; a higher Q narrows it.
+        let moved = ChainParams { mid_db: 6.0, mid_hz: 3_000.0, ..ChainParams::default() };
+        assert!((eq_response_db(3_000.0, &moved, sr) - 6.0).abs() < 0.05);
+        assert!(eq_response_db(900.0, &moved, sr) < 3.0);
+        let narrow = ChainParams { mid_q: 4.0, ..moved };
+        assert!(eq_response_db(2_000.0, &narrow, sr) < eq_response_db(2_000.0, &moved, sr) - 1.0);
+        // Shelf corners follow their frequency.
+        let low = ChainParams { low_db: 6.0, low_hz: 60.0, ..ChainParams::default() };
+        assert!(eq_response_db(300.0, &low, sr) < 0.5 && eq_response_db(20.0, &low, sr) > 4.0);
     }
 
     #[test]
     fn eq_biquads_deliver_the_reported_gain() {
-        let measure = |freq: f32, low: f32, mid: f32, high: f32| {
+        let measure = |freq: f32, low: f32, mid: f32, high: f32, mid_hz: f32| {
             let mut c = MasteringChain::new(48_000.0);
             engaged(
                 &mut c,
@@ -1426,6 +1484,7 @@ mod tests {
                     low_db: low,
                     mid_db: mid,
                     high_db: high,
+                    mid_hz,
                     ceiling_db: 0.0,
                     ..ChainParams::default()
                 },
@@ -1440,13 +1499,16 @@ mod tests {
             }
             20.0 * (peak / 0.1).log10()
         };
-        for (freq, low, mid, high) in [
-            (60.0, 6.0, 0.0, 0.0),
-            (900.0, 0.0, 6.0, 0.0),
-            (8_000.0, 0.0, 0.0, 6.0),
+        // The last row moves the bell, so the chain must build its filter at the new centre.
+        for (freq, low, mid, high, mid_hz) in [
+            (60.0, 6.0, 0.0, 0.0, EQ_MID_HZ),
+            (900.0, 0.0, 6.0, 0.0, EQ_MID_HZ),
+            (8_000.0, 0.0, 0.0, 6.0, EQ_MID_HZ),
+            (2_500.0, 0.0, 6.0, 0.0, 2_500.0),
         ] {
-            let measured = measure(freq, low, mid, high);
-            let expected = eq_response_db(freq, low, mid, high, 48_000.0);
+            let measured = measure(freq, low, mid, high, mid_hz);
+            let p = ChainParams { low_db: low, mid_db: mid, high_db: high, mid_hz, ..ChainParams::default() };
+            let expected = eq_response_db(freq, &p, 48_000.0);
             assert!(
                 (measured - expected).abs() < 0.5,
                 "{freq} Hz: measured {measured:.2} dB, response {expected:.2} dB"
@@ -1492,5 +1554,35 @@ mod tests {
             prev = l;
         }
         assert!((c.current().input_db - 12.0).abs() < 0.1);
+    }
+
+    /// Coming back from the unity wire must hand back cold stages, not their old state.
+    #[test]
+    fn the_wire_hands_back_cold_stages() {
+        let mut c = MasteringChain::new(48_000.0);
+        let tone = |i: usize| 0.4 * (TAU * 7_500.0 * i as f32 / 48_000.0).sin();
+        let on = ChainParams { mb_amount: 1.0, dyn_tone: 1.0, ..ChainParams::default() };
+        c.set_target(on);
+        let mut i = 0;
+        for _ in 0..24_000 {
+            c.process(tone(i), tone(i));
+            i += 1;
+        }
+        c.set_target(ChainParams::default());
+        while !(c.current().is_unity() && c.limiter_gain() > 0.999) {
+            assert!(i < 48_000 * 5, "never reached the wire");
+            c.process(tone(i), tone(i));
+            i += 1;
+        }
+        for _ in 0..96_000 {
+            c.process(0.0, 0.0);
+        }
+        assert_eq!(c.dyn_tone_cuts_db(), [0.0; 3]);
+        assert_eq!(c.multiband_gains_db(), [0.0; 3]);
+        c.set_target(on);
+        for k in 0..480 {
+            let (l, r) = c.process(0.0, 0.0);
+            assert!(l.abs() < 1e-6 && r.abs() < 1e-6, "sample {k}: {l} {r}");
+        }
     }
 }

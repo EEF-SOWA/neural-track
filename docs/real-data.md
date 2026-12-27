@@ -10,7 +10,7 @@ export). The trainer cannot verify that labels are correct or that the audio was
 ## 1. Measure a mix with the runtime analyzer
 
 ```bash
-cargo run --release -p neural-master-train -- features /path/to/mix.wav -14 > row.csv
+cargo run --release -p neural-track-train -- features /path/to/mix.wav -14 > row.csv
 ```
 
 `features` prints a header and one row of the 11 features, measured with exactly the same
@@ -74,8 +74,8 @@ master's features (loudness and band balance weighted highest, small regularisat
 towards the teacher's proposal).
 
 ```bash
-cargo build --release -p neural-master-train
-./target/release/neural-master-train fit input.wav reference_master.wav
+cargo build --release -p neural-track-train
+./target/release/neural-track-train fit input.wav reference_master.wav
 # stderr: cost <initial> -> <final>;  stdout: header + one full 15-column CSV row
 ```
 
@@ -94,7 +94,7 @@ cargo build --release -p neural-master-train
 the label row that teaches the model to undo it. No new labelled audio is needed.
 
 ```bash
-./target/release/neural-master-train synth master.wav degraded.wav \
+./target/release/neural-track-train synth master.wav degraded.wav \
     [--seed 7] [--group song-a] [--target -14] > row.csv
 ```
 
@@ -113,7 +113,7 @@ The tone match aims at a ten-band curve. `tone-target` prints the median curve o
 masters, deduplicated by song id, as a table plus the Rust array for `tone::DEFAULT_TARGET_DB`:
 
 ```bash
-./target/release/neural-master-train tone-target data/sonicmaster [--max-seconds 45]
+./target/release/neural-track-train tone-target data/sonicmaster [--max-seconds 45]
 ```
 
 The shipped default comes from this command over the 143 SonicMaster masters; the eleven Ozone
@@ -124,7 +124,7 @@ masters in `data/ozone/out` agree within 3 dB per band.
 and after, one row per file:
 
 ```bash
-./target/release/neural-master-train tone-match data/ozone/in --ref data/ozone/out
+./target/release/neural-track-train tone-match data/ozone/in --ref data/ozone/out
 ```
 
 `--ref` makes the target the same file name in another directory (a human master); without it the
@@ -146,10 +146,10 @@ saturate at the ±3 dB clamp. Raising the clamp to ±6 dB changed those numbers 
 ## 3. Train
 
 ```bash
-cargo run --release -p neural-master-train -- --data labels.csv
-cargo run --release -p neural-master-train -- --data labels.csv --eval-only  # metrics only
+cargo run --release -p neural-track-train -- --data labels.csv
+cargo run --release -p neural-track-train -- --data labels.csv --eval-only  # metrics only
 cargo test --workspace
-cargo xtask bundle neural_master --release
+cargo xtask bundle neural_track --release
 ```
 
 `--eval-only` trains in memory and prints the holdout metrics without rewriting
@@ -162,7 +162,7 @@ max error in physical units. The generated weight file records the CSV path in i
 To fall back to the synthetic teacher:
 
 ```bash
-cargo run --release -p neural-master-train
+cargo run --release -p neural-track-train
 ```
 
 ## Caveats

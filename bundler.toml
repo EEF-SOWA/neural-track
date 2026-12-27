@@ -1,2 +1,5 @@
-[neural_master]
-name = "Neural Master"
+[neural_track]
+name = "Neural Track"
+
+[neural_track_send]
+name = "Neural Track Send"

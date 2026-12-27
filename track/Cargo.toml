@@ -1,0 +1,13 @@
+[package]
+name = "neural_track_send"
+version = "0.1.0"
+edition = "2021"
+license = "ISC"
+
+[lib]
+crate-type = ["cdylib", "lib"]
+
+[dependencies]
+neural_track_dsp = { path = "../dsp" }
+neural_track_link = { path = "../link" }
+nice-plug = { version = "0.4.2", features = ["assert_process_allocs"] }

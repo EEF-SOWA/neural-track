@@ -26,7 +26,9 @@ impl Meters {
         Self { level: [FLOOR_DB; 2], hold: [FLOOR_DB; 2], age: [0.0; 2], gr: 0.0 }
     }
 
-    pub(crate) fn step(&mut self, in_db: f32, out_db: f32, gr_db: f32, dt: f32) {
+    /// Returns whether anything on screen is still moving.
+    pub(crate) fn step(&mut self, in_db: f32, out_db: f32, gr_db: f32, dt: f32) -> bool {
+        let before = [self.level[0], self.level[1], self.hold[0], self.hold[1], self.gr];
         let rise = 1.0 - (-dt / RISE_TAU).exp();
         for (i, target) in [in_db, out_db].into_iter().enumerate() {
             let target = target.max(FLOOR_DB);
@@ -51,6 +53,10 @@ impl Meters {
             gr_db.min(self.gr + GR_RELEASE_DB_PER_S * dt)
         }
         .min(0.0);
+        let after = [self.level[0], self.level[1], self.hold[0], self.hold[1], self.gr];
+        // A hold marker above its bar is waiting to fall, even while nothing moves.
+        before.iter().zip(after).any(|(a, b)| (a - b).abs() > 1e-3)
+            || (0..2).any(|i| self.hold[i] - self.level[i] > 0.01)
     }
 }
 

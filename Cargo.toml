@@ -1,8 +1,8 @@
 [workspace]
-members = ["dsp", "tools/train", "xtask"]
+members = ["dsp", "link", "track", "tools/train", "xtask"]
 
 [package]
-name = "neural_master"
+name = "neural_track"
 version = "0.1.0"
 edition = "2021"
 license = "ISC"
@@ -12,10 +12,14 @@ license = "ISC"
 crate-type = ["cdylib", "lib"]
 
 [dependencies]
-neural_master_dsp = { path = "dsp" }
+neural_track_dsp = { path = "dsp" }
+neural_track_link = { path = "link" }
 egui = { version = "0.37.0", default-features = false, features = ["default_fonts"] }
 nice-plug = { version = "0.4.2", features = ["assert_process_allocs", "standalone"] }
 nice-plug-egui = "0.6.0"
+
+[dev-dependencies]
+png = "0.18.1"
 
 [profile.release]
 lto = "thin"

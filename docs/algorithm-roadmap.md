@@ -34,7 +34,7 @@ the limiter then remove level that nobody adds back.
 ## Phase A: offline render and metrics (built 2026-11-11)
 
 ```bash
-cargo run --release -p neural-master-train -- render [--target -14] [--strength 0.8] [--out DIR] [mix.wav ...]
+cargo run --release -p neural-track-train -- render [--target -14] [--strength 0.8] [--out DIR] [mix.wav ...]
 ```
 
 - Runs WAVs (or, with no paths, a built-in set of 30 s seeded pink noise, steady and moving, at
@@ -400,7 +400,7 @@ that comes from the loop at strength 0.8, not from this stage. `profile`, every 
   of the broadband power on a 2 ms / 60 ms envelope. A full-band jump (a drop) leaves the shares
   alone, so it is not cut (regression test).
 - Thresholds are the p99 of that same share over the SonicMaster masters
-  (`neural-master-train dyn-stats data/sonicmaster --max-seconds 45`, 143 songs), cut at 4:1,
+  (`neural-track-train dyn-stats data/sonicmaster --max-seconds 45`, 143 songs), cut at 4:1,
   at most 6 dB. A loaded reference does not move them yet (`shortcut:` in the code).
 
 | band | p50 | p90 | p95 | p99 (threshold) | p99.9 |
@@ -430,7 +430,7 @@ a separate decision.
 
 ## Performance (measured 2026-11-18)
 
-`cargo run --release -p neural-master-train -- profile 10` measures the runtime path on synthetic
+`cargo run --release -p neural-track-train -- profile 10` measures the runtime path on synthetic
 stereo material, best of three passes, at 48 kHz:
 
 | Stage | ns/sample | Share of one core |

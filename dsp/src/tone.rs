@@ -32,7 +32,7 @@ const BAND_WEIGHT: [f32; N_BANDS] = [0.5, 0.8, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.9
 /// Default target: the median ten-band shape of the 143 SonicMaster masters in
 /// `data/sonicmaster`, measured with [`ToneMeter`] over the first 45 s of each. The eleven
 /// Ozone masters in `data/ozone/out` land within 3 dB of it on every band. Regenerate with
-/// `cargo run -p neural-master-train -- tone-target data/sonicmaster`.
+/// `cargo run -p neural-track-train -- tone-target data/sonicmaster`.
 pub const DEFAULT_TARGET_DB: [f32; N_BANDS] = [
     -14.5, -8.6, -6.9, -7.3, -8.0, -10.1, -12.9, -16.5, -19.6, -29.0,
 ];

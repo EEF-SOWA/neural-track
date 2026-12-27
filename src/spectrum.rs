@@ -39,6 +39,11 @@ const BAND_HI: f32 = 1.059_463_1;
 /// Equivalent noise bandwidth of the Hann window, in bins: a sine spreads this much power.
 const HANN_ENBW: f32 = 1.5;
 
+/// Below -120 dBFS nothing reaches the display.
+pub(crate) fn silent(samples: &[f32]) -> bool {
+    samples.iter().all(|s| s.abs() < 1e-6)
+}
+
 pub(crate) fn freq(i: usize) -> f32 {
     20.0 * 1000f32.powf(i as f32 / (POINTS - 1) as f32)
 }
@@ -127,6 +132,9 @@ pub(crate) struct Spectrum {
     pub(crate) peak: [f32; POINTS],
     /// False until the first frame, which sets `db` directly instead of rising into it.
     primed: bool,
+    /// Ring position of the last analysis and its result, which `db` moves towards.
+    last_pos: Option<usize>,
+    raw: [f32; POINTS],
 }
 
 impl Spectrum {
@@ -140,6 +148,8 @@ impl Spectrum {
             db: [FLOOR_DB; POINTS],
             peak: [FLOOR_DB; POINTS],
             primed: false,
+            last_pos: None,
+            raw: [FLOOR_DB; POINTS],
         };
         spectrum.set_sample_rate(48_000.0);
         spectrum
@@ -157,24 +167,44 @@ impl Spectrum {
         self.long = Fft::new(long);
         self.samples = vec![0.0; long];
         self.right = vec![0.0; long];
+        self.last_pos = None;
     }
 
     /// Pull the newest samples from the audio thread and refresh `db`; `dt` is the frame time (s).
-    pub(crate) fn update(&mut self, t: &Telemetry, dt: f32) {
+    /// Returns whether the traces are still moving.
+    pub(crate) fn update(&mut self, t: &Telemetry, dt: f32) -> bool {
         self.set_sample_rate(t.sample_rate.load(Ordering::Relaxed));
-        t.scope_read_stereo(&mut self.samples, &mut self.right);
-        self.analyze(dt);
+        let pos = t.scope_pos.load(Ordering::Acquire);
+        if self.last_pos != Some(pos) {
+            t.scope_read_stereo(&mut self.samples, &mut self.right);
+        }
+        self.advance(pos, dt)
     }
 
     /// Same as [`Self::update`] but reads the pre-chain (input) ring, so the input spectrum can
     /// be drawn behind the processed one.
-    pub(crate) fn update_input(&mut self, t: &Telemetry, dt: f32) {
+    pub(crate) fn update_input(&mut self, t: &Telemetry, dt: f32) -> bool {
         self.set_sample_rate(t.sample_rate.load(Ordering::Relaxed));
-        t.scope_read_input_stereo(&mut self.samples, &mut self.right);
-        self.analyze(dt);
+        let pos = t.scope_in_pos.load(Ordering::Acquire);
+        if self.last_pos != Some(pos) {
+            t.scope_read_input_stereo(&mut self.samples, &mut self.right);
+        }
+        self.advance(pos, dt)
     }
 
-    fn analyze(&mut self, dt: f32) {
+    /// The FFTs run only on new, audible samples; the traces keep falling without them.
+    fn advance(&mut self, pos: usize, dt: f32) -> bool {
+        let fresh = self.last_pos.replace(pos) != Some(pos);
+        let audible = fresh && !(silent(&self.samples) && silent(&self.right));
+        if audible {
+            self.transform();
+        } else if fresh {
+            self.raw = [FLOOR_DB; POINTS];
+        }
+        self.settle(dt) || audible
+    }
+
+    fn transform(&mut self) {
         for (m, r) in self.samples.iter_mut().zip(&self.right) {
             *m = 0.5 * (*m + r);
         }
@@ -206,18 +236,25 @@ impl Spectrum {
             }
         }
         // Clamped so a non-finite value can never reach the painter.
-        let raw = raw.map(|p| (10.0 * p.max(1e-12).log10()).clamp(FLOOR_DB, 20.0));
+        self.raw = raw.map(|p| (10.0 * p.max(1e-12).log10()).clamp(FLOOR_DB, 20.0));
+    }
+
+    /// Move the traces towards `raw`. Returns whether any point moved visibly.
+    fn settle(&mut self, dt: f32) -> bool {
+        let mut moved = false;
         let rise = if self.primed { 1.0 - (-dt / RISE_TAU).exp() } else { 1.0 };
         self.primed = true;
-        for (i, &new) in raw.iter().enumerate() {
-            let cur = self.db[i];
+        for (i, &new) in self.raw.iter().enumerate() {
+            let (cur, cur_peak) = (self.db[i], self.peak[i]);
             self.db[i] = if new > cur {
                 cur + rise * (new - cur)
             } else {
                 new.max(cur - FALL_DB_PER_S * dt)
             };
             self.peak[i] = self.db[i].max(self.peak[i] - PEAK_FALL_DB_PER_S * dt);
+            moved |= (self.db[i] - cur).abs() > 1e-3 || (self.peak[i] - cur_peak).abs() > 1e-3;
         }
+        moved
     }
 }
 
@@ -404,6 +441,9 @@ mod tests {
             a.update(&t, 0.016);
             let start = std::time::Instant::now();
             for _ in 0..100 {
+                // Without a new sample the FFTs would be skipped.
+                t.scope_push(0.1, 0.1);
+                t.scope_push_in(0.1, 0.1);
                 a.update(&t, 0.016);
                 b.update_input(&t, 0.016);
             }

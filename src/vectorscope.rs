@@ -1,7 +1,9 @@
 //! GUI-side vectorscope (goniometer) data: the newest post-chain stereo samples, an automatic
 //! display gain and the output's phase correlation. Drawing lives in `editor.rs`.
 
+use crate::spectrum::silent;
 use crate::Telemetry;
+use std::sync::atomic::Ordering;
 
 /// Samples drawn per frame: about 43 ms at 48 kHz, so each sample stays for two or three 60 fps
 /// frames and fades with age (the afterglow).
@@ -28,6 +30,8 @@ pub(crate) struct Vectorscope {
     pub(crate) gain: f32,
     /// Smoothed phase correlation of the output, -1..=1. Held through silence.
     pub(crate) correlation: f32,
+    /// Ring position of the last update; unchanged means the audio thread stopped.
+    last_pos: usize,
 }
 
 impl Vectorscope {
@@ -37,12 +41,20 @@ impl Vectorscope {
             r: vec![0.0; N],
             gain: 1.0,
             correlation: 0.0,
+            last_pos: 0,
         }
     }
 
-    pub(crate) fn update(&mut self, t: &Telemetry, dt: f32) {
+    /// Returns whether the picture is still changing.
+    pub(crate) fn update(&mut self, t: &Telemetry, dt: f32) -> bool {
+        let pos = t.scope_pos.load(Ordering::Acquire);
+        let fresh = std::mem::replace(&mut self.last_pos, pos) != pos;
         t.scope_read_stereo(&mut self.l, &mut self.r);
+        let before = (self.gain, self.correlation);
         self.analyze(dt);
+        fresh && !(silent(&self.l) && silent(&self.r))
+            || (self.gain - before.0).abs() > 1e-3 * self.gain
+            || (self.correlation - before.1).abs() > 1e-3
     }
 
     fn analyze(&mut self, dt: f32) {

@@ -1,19 +1,19 @@
 #![allow(clippy::needless_range_loop, clippy::manual_is_multiple_of)]
 //! Offline distillation of the reference mastering teacher into the on-device MLP.
 //!
-//! `cargo run --release -p neural-master-train`
+//! `cargo run --release -p neural-track-train`
 //!
 //! Generates `dsp/src/weights.rs` and `docs/model-report.md`. No third-party dependencies: the
 //! network, gradients and Adam optimiser are plain Rust, so the trainer and the inference code
-//! share exactly the same feature/parameter definitions from `neural_master_dsp`.
+//! share exactly the same feature/parameter definitions from `neural_track_dsp`.
 
-use neural_master_dsp::features::{
+use neural_track_dsp::features::{
     normalize, reference_master, denormalize, Features, Settings, FEATURE_MAX, FEATURE_MIN,
     N_FEATURES, N_SETTINGS, SETTING_MAX, SETTING_MIN,
 };
-use neural_master_dsp::model::{N_HIDDEN1, N_HIDDEN2};
-use neural_master_dsp::engine::{Controls, Engine};
-use neural_master_dsp::{
+use neural_track_dsp::model::{N_HIDDEN1, N_HIDDEN2};
+use neural_track_dsp::engine::{Controls, Engine};
+use neural_track_dsp::{
     fit_band_gains, integrated_lufs, Analyzer, ChainParams, MasteringChain, ToneMeter,
     ToneProfile, DEFAULT_TARGET_DB, N_BANDS,
 };
@@ -1023,7 +1023,7 @@ fn analyze_frames(frames: &[[f32; 2]], sample_rate: f32) -> Features {
 fn synth_command(args: &[String]) -> Result<(), String> {
     if args.len() < 2 {
         return Err(
-            "usage: neural-master-train synth <in.wav> <out.wav> [--seed N] [--group NAME] [--target LUFS]"
+            "usage: neural-track-train synth <in.wav> <out.wav> [--seed N] [--group NAME] [--target LUFS]"
                 .into(),
         );
     }
@@ -1307,7 +1307,7 @@ fn compare_files(a_path: &str, b_path: &str) -> Result<Comparison, String> {
 /// judge the plugin's output against an external master (for example the Ozone reference set).
 fn compare_command(args: &[String]) -> Result<(), String> {
     if args.len() < 2 {
-        return Err("usage: neural-master-train compare <a.wav> <b.wav>".into());
+        return Err("usage: neural-track-train compare <a.wav> <b.wav>".into());
     }
     let c = compare_files(&args[0], &args[1])?;
     println!("metric,a,b,diff");
@@ -1375,7 +1375,7 @@ fn compare_set_command(args: &[String]) -> Result<(), String> {
     }
     if dirs.len() != 2 {
         return Err(
-            "usage: neural-master-train compare-set <in-dir> <out-dir> [--out report.csv]".into(),
+            "usage: neural-track-train compare-set <in-dir> <out-dir> [--out report.csv]".into(),
         );
     }
     let mut names: Vec<String> = fs::read_dir(&dirs[0])
@@ -1470,7 +1470,7 @@ fn wav_groups(dir: &str) -> Result<Vec<(String, String)>, String> {
 /// `dsp/src/diagnose.rs` are read off this table.
 fn diagnose_stats_command(args: &[String]) -> Result<(), String> {
     let Some(dir) = args.first() else {
-        return Err("usage: neural-master-train diagnose-stats <dir> [--max-seconds N]".into());
+        return Err("usage: neural-track-train diagnose-stats <dir> [--max-seconds N]".into());
     };
     let max_seconds: f32 = match args.get(1).map(String::as_str) {
         None => 60.0,
@@ -1515,7 +1515,7 @@ fn diagnose_stats_command(args: &[String]) -> Result<(), String> {
         values.sort_by(f32::total_cmp);
         let at = |q: usize| values[(values.len() * q / 100).min(values.len() - 1)];
         let name = match col {
-            k if k < N_BANDS => format!("band {:.0} Hz dev dB", neural_master_dsp::tone::CENTERS[k]),
+            k if k < N_BANDS => format!("band {:.0} Hz dev dB", neural_track_dsp::tone::CENTERS[k]),
             k if k == N_BANDS => "correlation".to_string(),
             _ => "crest dB".to_string(),
         };
@@ -1528,9 +1528,9 @@ fn diagnose_stats_command(args: &[String]) -> Result<(), String> {
 /// get. Runs the dynamic tone stage's own detector and prints percentiles of each band's fast
 /// share of the broadband power; `dyntone::THRESHOLD_DB` is the p99 row.
 fn dyn_stats_command(args: &[String]) -> Result<(), String> {
-    use neural_master_dsp::dyntone::DynTone;
+    use neural_track_dsp::dyntone::DynTone;
     let Some(dir) = args.first() else {
-        return Err("usage: neural-master-train dyn-stats <dir> [--max-seconds N]".into());
+        return Err("usage: neural-track-train dyn-stats <dir> [--max-seconds N]".into());
     };
     let max_seconds: f32 = match args.get(1).map(String::as_str) {
         None => 60.0,
@@ -1575,7 +1575,7 @@ fn dyn_stats_command(args: &[String]) -> Result<(), String> {
             }
             5.0
         };
-        let hz = neural_master_dsp::tone::CENTERS[neural_master_dsp::dyntone::BANDS[k]];
+        let hz = neural_track_dsp::tone::CENTERS[neural_track_dsp::dyntone::BANDS[k]];
         println!("{hz:.0} Hz,{:.1},{:.1},{:.1},{:.1},{:.1}", at(0.5), at(0.9), at(0.95), at(0.99), at(0.999));
     }
     Ok(())
@@ -1588,7 +1588,7 @@ fn dyn_stats_command(args: &[String]) -> Result<(), String> {
 /// pasted into `tone::DEFAULT_TARGET_DB`.
 fn tone_target_command(args: &[String]) -> Result<(), String> {
     let Some(dir) = args.first() else {
-        return Err("usage: neural-master-train tone-target <dir> [--max-seconds N]".into());
+        return Err("usage: neural-track-train tone-target <dir> [--max-seconds N]".into());
     };
     let mut max_seconds = 60.0f32;
     let mut index = 1;
@@ -1646,7 +1646,7 @@ fn tone_target_command(args: &[String]) -> Result<(), String> {
         let p90 = values[values.len() * 9 / 10];
         println!(
             "{k},{:.1},{:.2},{:.2},{:.2}",
-            neural_master_dsp::tone::CENTERS[k],
+            neural_track_dsp::tone::CENTERS[k],
             median[k],
             p10,
             p90
@@ -1672,7 +1672,7 @@ fn tone_target_command(args: &[String]) -> Result<(), String> {
 fn tone_match_command(args: &[String]) -> Result<(), String> {
     let Some(dir) = args.first() else {
         return Err(
-            "usage: neural-master-train tone-match <in-dir> [--ref <dir>] [--max-seconds N]".into(),
+            "usage: neural-track-train tone-match <in-dir> [--ref <dir>] [--max-seconds N]".into(),
         );
     };
     let mut ref_dir: Option<String> = None;
@@ -1825,7 +1825,7 @@ fn profile_command(args: &[String]) -> Result<(), String> {
         .first()
         .map(|s| s.parse::<f32>())
         .transpose()
-        .map_err(|_| "usage: neural-master-train profile [seconds]")?
+        .map_err(|_| "usage: neural-track-train profile [seconds]")?
         .unwrap_or(10.0)
         .clamp(0.1, 600.0);
     let sr = 48_000.0f32;
@@ -1881,6 +1881,7 @@ fn profile_command(args: &[String]) -> Result<(), String> {
         clip: 0.5,
         mb_amount: 0.5,
         dyn_tone: 0.5,
+        ..ChainParams::default()
     };
 
     let mut chain = MasteringChain::new(sr);
@@ -1918,7 +1919,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("features") {
         if args.len() < 2 {
-            eprintln!("usage: neural-master-train features <mix.wav> [target_lufs]");
+            eprintln!("usage: neural-track-train features <mix.wav> [target_lufs]");
             process::exit(2);
         }
         let target = args
@@ -1947,7 +1948,7 @@ fn main() {
     }
     if args.first().map(String::as_str) == Some("fit") {
         if args.len() < 3 {
-            eprintln!("usage: neural-master-train fit <input.wav> <gt_master.wav>");
+            eprintln!("usage: neural-track-train fit <input.wav> <gt_master.wav>");
             eprintln!(
                 "Prints one CSV row: 11 measured input features + 4 chain settings fitted by\n\
                  coordinate descent so the runtime chain output matches the master's features."
@@ -1977,7 +1978,7 @@ fn main() {
     }
     if args.first().map(String::as_str) == Some("stats") {
         if args.len() < 2 {
-            eprintln!("usage: neural-master-train stats <labels.csv>");
+            eprintln!("usage: neural-track-train stats <labels.csv>");
             process::exit(2);
         }
         if let Err(e) = stats_command(&args[1]) {
@@ -2038,7 +2039,7 @@ fn main() {
             "--eval-only" => eval_only = true,
             other => {
                 eprintln!(
-                    "unknown argument {other:?}; usage: neural-master-train [--data labels.csv] [--eval-only]"
+                    "unknown argument {other:?}; usage: neural-track-train [--data labels.csv] [--eval-only]"
                 );
                 process::exit(2);
             }
@@ -2152,7 +2153,7 @@ fn main() {
          // @generated by tools/train. Do not edit by hand.\n\
          // 11 -> 24 -> 24 -> 7 MLP, tanh hidden layers, row-major (output index major).\n\
          // Training data: {provenance}\n\
-         // Regenerate with: cargo run --release -p neural-master-train\n"
+         // Regenerate with: cargo run --release -p neural-track-train\n"
     );
     weights.push_str(&array("W1", &net.l1.w));
     weights.push_str(&array("B1", &net.l1.b));
@@ -2185,7 +2186,7 @@ fn main() {
     };
     let mut report = format!(
         "# On-device model report\n\n\
-         Generated by `cargo run --release -p neural-master-train`. This file is a build artefact.\n\n\
+         Generated by `cargo run --release -p neural-track-train`. This file is a build artefact.\n\n\
          ## What the model is\n\n\
          A fully connected 11-24-24-4 MLP with tanh hidden layers and a linear output. It maps a\n\
          measurement of the input mix (loudness, crest, 3-band balance, dynamics, correlation,\n\
@@ -2199,9 +2200,9 @@ fn main() {
     );
     report.push_str(&format!(
         "- Parameters: {} f32 ({:.1} KiB)\n- Multiply-adds per inference: {}\n- Inference cadence: every 200 ms (~5 Hz)\n- Runtime dependencies: none (no BLAS, no ONNX, no allocations, no network)\n\n",
-        neural_master_dsp::model::PARAMETER_COUNT,
-        neural_master_dsp::model::PARAMETER_COUNT as f32 * 4.0 / 1024.0,
-        neural_master_dsp::model::MACS_PER_INFERENCE
+        neural_track_dsp::model::PARAMETER_COUNT,
+        neural_track_dsp::model::PARAMETER_COUNT as f32 * 4.0 / 1024.0,
+        neural_track_dsp::model::MACS_PER_INFERENCE
     ));
     report.push_str(&format!(
         "## Training\n\n- Optimiser: Adam (lr {LR}, beta1 {BETA1}, beta2 {BETA2})\n- {STEPS} steps x {BATCH} samples = {} sampled training examples\n- Xavier uniform initialisation, fixed seed {SEED:#x}\n- Training source: {provenance}\n- Holdout: {holdout_label}\n\n",
@@ -2217,7 +2218,7 @@ fn main() {
         ));
     }
     report.push_str(
-        "\nErrors are in physical units (dB / 0-1 / width multiplier). `cargo test -p neural_master_dsp`\n\
+        "\nErrors are in physical units (dB / 0-1 / width multiplier). `cargo test -p neural_track_dsp`\n\
          checks the mean absolute error against these figures on an independent sample set.\n",
     );
     let report_path = format!("{manifest}/../../docs/model-report.md");
@@ -2237,7 +2238,7 @@ mod tests {
     fn render_at_zero_strength_is_a_wire_and_measures_the_whole_signal() {
         let (name, frames) = synthetic_set().swap_remove(1); // steady pink, x0.3
         let r = render_signal(&frames, 48_000.0, -14.0, 0.0, false, 0.0, 0.0);
-        let lag = neural_master_dsp::LATENCY_SAMPLES;
+        let lag = neural_track_dsp::LATENCY_SAMPLES;
         assert!(r.out[..lag].iter().all(|f| *f == [0.0, 0.0]));
         assert!(
             r.out[lag..] == frames[..frames.len() - lag],

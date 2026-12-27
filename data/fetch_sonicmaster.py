@@ -49,7 +49,7 @@ def fetch_rows(offset: int):
 
 
 def download_bytes(url: str) -> bytes:
-    req = urllib.request.Request(url, headers={"User-Agent": "neural-master-data/0.1"})
+    req = urllib.request.Request(url, headers={"User-Agent": "neural-track-data/0.1"})
     with retry(lambda: urllib.request.urlopen(req, timeout=120)) as r:
         return r.read()
 

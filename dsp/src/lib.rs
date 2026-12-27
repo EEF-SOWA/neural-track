@@ -1,5 +1,5 @@
 #![allow(clippy::needless_range_loop, clippy::field_reassign_with_default)]
-//! `neural_master_dsp` -- allocation-free DSP for the Neural Master plugin.
+//! `neural_track_dsp` -- allocation-free DSP for the Neural Track plugin.
 //!
 //! Three independent pieces:
 //! * [`analysis`] measures the input signal and produces an 11-value [`features::Features`] vector.

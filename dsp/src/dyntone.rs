@@ -17,7 +17,7 @@ pub const BANDS: [usize; 3] = [6, 7, 8];
 /// Same width as the tone meter's bands.
 const BAND_Q: f32 = 1.4;
 /// Per band, p99 of the fast share (dB) over the SonicMaster masters, from
-/// `neural-master-train dyn-stats data/sonicmaster --max-seconds 45` (143 songs; p95 sits 2-4 dB lower).
+/// `neural-track-train dyn-stats data/sonicmaster --max-seconds 45` (143 songs; p95 sits 2-4 dB lower).
 // shortcut: fixed to the built-in master set, a loaded reference does not move them; derive them
 // from the reference curve once references carry more than a ten-band average.
 pub const THRESHOLD_DB: [f32; 3] = [-4.4, -5.6, -5.3];
@@ -139,6 +139,10 @@ impl DynTone {
     #[inline]
     pub fn process(&mut self, l: f32, r: f32, amount: f32) -> (f32, f32) {
         if amount < 1e-4 {
+            // Clear the state once on the way off, so a later start warms up from silence.
+            if self.warm < self.warm_len {
+                self.reset();
+            }
             return (l, r);
         }
         let bands = self.detect(l, r);
@@ -242,6 +246,23 @@ mod tests {
         for i in 0..10_000 {
             let x = noise(&mut seed);
             assert_eq!(d.process(x, -x, 0.0), (x, -x), "sample {i}");
+        }
+    }
+
+    /// Switching off drops the cut at once, and switching back on warms up from silence.
+    #[test]
+    fn switching_off_resets_the_cut() {
+        let mut d = DynTone::new(48_000.0);
+        let tone = |i: usize| 0.4 * (TAU * 7_500.0 * i as f32 / 48_000.0).sin();
+        for i in 0..24_000 {
+            d.process(tone(i), tone(i), 1.0);
+        }
+        assert!(d.cuts_db()[2] < 0.0, "{:?}", d.cuts_db());
+        d.process(0.0, 0.0, 0.0);
+        assert_eq!(d.cuts_db(), [0.0; 3]);
+        for i in 24_000..24_000 + 480 {
+            let x = tone(i);
+            assert_eq!(d.process(x, x, 1.0), (x, x), "sample {i}");
         }
     }
 }

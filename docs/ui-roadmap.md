@@ -150,6 +150,29 @@ Built 2026-11-11, seen only in the headless render.
 - Limits: no file dialog, drag-and-drop only; 60 s cap. The reader accepts
   PCM/float/WAVE_FORMAT_EXTENSIBLE and mono or stereo.
 
+## Polish pass (2026-12-27)
+
+- `src/editor_snapshot.rs` draws the real editor offscreen and rasterises it, replacing the
+  throwaway rasteriser from Phase 0. It checks 18 states at 1x and 2x for cut-off, overlapping,
+  small or missing text, and the click targets for size and overlap.
+- Found and fixed: missing glyphs in the EQ legend, knob values wrapping onto a second line,
+  percentages without a unit, slider handles over their own value, 15-19 px click targets, and
+  DELIVERY buttons that had been drawn disabled and ignored clicks.
+- One accent: cyan for the user's controls, amber for the assistant and the target. Cards share one
+  neutral material, module widths follow the knob count, the analyzer is taller, and a bypassed
+  module is dimmed and struck through in the header. Tab and the arrow keys work on every knob.
+
+Self-scored on the headless render, not on a real screen:
+
+| Item | Before | After | Reason | Next fix |
+|---|---|---|---|---|
+| Hierarchy | 3 | 4 | The analyzer leads; the rail still carries seven equal readouts | Make one loudness readout dominant |
+| Legibility | 2 | 4 | Everything is 10.5 px or more and on one line | Shorten the footnotes |
+| Consistency | 2 | 4 | Type and card spacing come from tokens; some meter offsets are literals | Move those to tokens |
+| Material and detail | 3 | 4 | One card material and light; knobs are flat | Bevel the knob caps |
+| State feedback | 3 | 4 | Hover, press, focus, bypass, clip and hold are visible | Show host automation |
+| Identity | 3 | 4 | AI markers on the knobs and the target curve | Give the assistant its own visual |
+
 ## Phase 5: state, presets and release (2–3 days)
 
 - Built 2026-11-18: **DELIVERY** panel in the rail with three factory presets — STREAM (-14 LUFS,
@@ -163,7 +186,7 @@ Built 2026-11-11, seen only in the headless render.
   saved at 900x700 reopen at the default size instead of clipping the new panel.
 - Not built: user presets (the host's preset system already saves the full state), and the param
   versioning check.
-- `cargo xtask bundle neural_master --release`, then rerun clap-validator and compare with the
+- `cargo xtask bundle neural_track --release`, then rerun clap-validator and compare with the
   baseline in the README (30 passed, 4 failed, 10 skipped).
 - Test inside a real DAW (Reaper or Logic) with automation, resizing and reopening the editor.
 

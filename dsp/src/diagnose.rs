@@ -15,7 +15,7 @@ const SILENCE_DB: f32 = -39.5;
 pub const MIN_INTERVALS: u32 = 50;
 
 /// Per band: how far real masters sit from [`DEFAULT_TARGET_DB`] (p5 below, p95 above), from
-/// `neural-master-train diagnose-stats data/sonicmaster --max-seconds 45` (143 songs). A band is flagged only beyond both this
+/// `neural-track-train diagnose-stats data/sonicmaster --max-seconds 45` (143 songs). A band is flagged only beyond both this
 /// spread and what the tone stage can correct.
 const BAND_P5_DB: [f32; N_BANDS] = [-8.2, -7.1, -3.8, -3.1, -5.1, -5.7, -7.1, -6.2, -7.4, -8.4];
 const BAND_P95_DB: [f32; N_BANDS] = [6.3, 4.5, 2.0, 2.4, 3.5, 3.9, 4.1, 5.6, 5.2, 7.2];

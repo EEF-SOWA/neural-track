@@ -59,6 +59,8 @@ fn residual(u: f32, t: f32) -> f32 {
 
 pub struct Clipper {
     h: [f32; TAPS],
+    /// Worst-case OS-scaled gain of one interpolated phase, with a margin for f32 rounding.
+    bound: f32,
     /// Base-rate input history per channel, newest at `x_idx`.
     x_hist: [[f32; CLIP_DELAY + 1]; 2],
     x_idx: usize,
@@ -77,8 +79,14 @@ impl Default for Clipper {
 
 impl Clipper {
     pub fn new() -> Self {
+        let h = lowpass();
+        // The 0.1 % margin is far above the f32 error of a 25-term sum.
+        let phase_gain = (0..OS)
+            .map(|p| h[p..].iter().step_by(OS).map(|w| w.abs()).sum::<f32>())
+            .fold(0.0, f32::max);
         Self {
-            h: lowpass(),
+            h,
+            bound: OS as f32 * phase_gain * 1.001,
             x_hist: [[0.0; CLIP_DELAY + 1]; 2],
             x_idx: 0,
             r_hist: [[0.0; TAPS]; 2],
@@ -89,6 +97,12 @@ impl Clipper {
 
     pub fn reset(&mut self) {
         *self = Self { h: self.h, ..Self::new() };
+    }
+
+    /// Every residual is exactly zero, so the upsampler can be skipped (`bound` caps each phase).
+    fn below_knee(&self, threshold: f32) -> bool {
+        let a = threshold * KNEE;
+        self.x_hist.iter().flatten().all(|v| v.abs() * self.bound <= a)
     }
 
     /// One stereo sample in, the sample from `CLIP_DELAY` ago out, clipped at `threshold`
@@ -105,6 +119,8 @@ impl Clipper {
             delayed[c] = self.x_hist[c][(self.x_idx + 1) % H];
         }
 
+        // Below the knee every residual is zero: skip the upsampler and record the same zeros.
+        let threshold = threshold.filter(|&t| !self.below_knee(t));
         let mut any = false;
         let base = self.r_idx;
         for p in 0..OS {
@@ -271,5 +287,24 @@ mod tests {
         let raw = 10.0 * (a_raw / h_raw).log10();
         println!("inharmonic/harmonic: oversampled {os:.1} dB, naive {raw:.1} dB");
         assert!(os < raw - 20.0, "oversampled {os:.1} dB vs naive {raw:.1} dB");
+    }
+
+    /// A twin with `bound` infinite never skips, so the skip must match it bit for bit.
+    #[test]
+    fn the_upsampler_skip_is_bit_exact() {
+        let mut c = Clipper::new();
+        let mut twin = Clipper::new();
+        twin.bound = f32::INFINITY;
+        let mut quiet = 0usize;
+        for i in 0..48_000 {
+            let s = i as f32 / 48_000.0;
+            let x = 1.6 * (0.5 + 0.5 * (TAU * 4.0 * s).sin()) * (TAU * 1_000.0 * s).sin();
+            let t = 0.65 + 0.35 * (TAU * 1.5 * s).sin();
+            let (l, r) = c.process(x, -0.5 * x, Some(t));
+            let (wl, wr) = twin.process(x, -0.5 * x, Some(t));
+            assert_eq!((l.to_bits(), r.to_bits()), (wl.to_bits(), wr.to_bits()), "sample {i}");
+            quiet += c.below_knee(t) as usize;
+        }
+        assert!(quiet > 1_000, "the skip must engage: {quiet}");
     }
 }

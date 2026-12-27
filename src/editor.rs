@@ -1,24 +1,27 @@
 use crate::meters::{self, Meters};
 use crate::spectrum::{self, Spectrum};
 use crate::vectorscope::{self, Vectorscope};
-use crate::{NeuralMasterParams, ReferenceTarget, Telemetry, HIST_LEN};
-use neural_master_dsp::diagnose::{Code, MAX_FINDINGS};
-use neural_master_dsp::tone::{CENTERS, N_BANDS};
-use neural_master_dsp::{
+use crate::{NeuralTrackParams, ReferenceTarget, Telemetry, HIST_LEN};
+use neural_track_dsp::diagnose::{Code, MAX_FINDINGS};
+use neural_track_dsp::tone::{CENTERS, N_BANDS};
+use neural_track_dsp::{
     bands_response_db, Analyzer, ToneMeter, DEFAULT_TARGET_DB,
 };
+use neural_track_link::{now_ms, Link, Reading, DEFAULT_NAME, ROLES};
 use nice_plug::context::gui::GuiContext;
+use nice_plug::editor::{dpi::LogicalSize, SizeConstraints};
 use nice_plug::prelude::*;
 use nice_plug_egui::{
     create_egui_editor, EguiEditor, EguiEditorState, EguiNiceSettings, NiceEguiApp,
     RepaintNotifier,
 };
 use egui::{
-    self, pos2, vec2, Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, Ui,
+    self, pos2, vec2, Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2,
 };
 use std::f32::consts::{FRAC_1_SQRT_2, PI, TAU};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::time::Duration;
 
 // Midnight glass & neon palette inspired by Flux Pure Analyzer.
 const BG: Color32 = Color32::from_rgb(0x06, 0x08, 0x0c);
@@ -31,38 +34,117 @@ const TEXT: Color32 = Color32::from_rgb(0xe8, 0xee, 0xf7);
 const DIM: Color32 = Color32::from_rgb(0x78, 0x85, 0x99);
 
 const CYAN: Color32 = Color32::from_rgb(0x00, 0xe5, 0xff);
-const VIOLET: Color32 = Color32::from_rgb(0x7c, 0x6c, 0xff);
-const MAGENTA: Color32 = Color32::from_rgb(0xe0, 0x40, 0xfb);
 const EMERALD: Color32 = Color32::from_rgb(0x14, 0xf1, 0x95);
 const AMBER: Color32 = Color32::from_rgb(0xff, 0xb8, 0x4d);
 const YELLOW: Color32 = Color32::from_rgb(0xf7, 0xd1, 0x54);
 const CRIMSON: Color32 = Color32::from_rgb(0xff, 0x38, 0x64);
 
+/// Trace colour of the spectra: cooler and dimmer than CYAN, so the EQ curve stays in front.
+const SPEC: Color32 = Color32::from_rgb(0x6f, 0x8c, 0xc4);
+
+// Type scale. BRAND, TITLE, VALUE, LABEL, CAPTION; nothing in the editor is smaller.
+const BRAND: f32 = 18.0;
+const VALUE: f32 = 13.0;
+const TITLE: f32 = 12.0;
+const LABEL: f32 = 11.0;
+const CAPTION: f32 = 10.5;
+
+// Spacing is a multiple of 4.
+const MARGIN: f32 = 16.0;
+const PAD: f32 = 12.0;
+const GAP: f32 = 8.0;
+
 const RAIL_W: f32 = 196.0;
-const METER_H: f32 = 280.0;
-const MODULE_H: f32 = 112.0;
-const HIST_H: f32 = 60.0;
-const ANALYZER_H: f32 = 220.0;
+const METER_H: f32 = 294.0;
+const KNOB_ROW_H: f32 = 108.0;
+/// Content height of the three cards in the bottom row, so their edges line up.
+const BOTTOM_H: f32 = 136.0;
+const ANALYZER_H: f32 = 256.0;
+const SCOPE_W: f32 = 220.0;
+/// Drawn height of pills and buttons, and the smallest click target around any control.
+const CONTROL_H: f32 = 24.0;
+const HIT: f32 = 32.0;
 
 fn load(field: &AtomicF32) -> f32 {
     field.load(Ordering::Relaxed)
 }
 
 /// Logical editor window size; fixed, so the layout tests check the real window.
-pub(crate) const SIZE: (f64, f64) = (1000.0, 800.0);
+pub(crate) const SIZE: (f64, f64) = (1060.0, 860.0);
 
-pub struct NeuralMasterEditor {
+pub struct NeuralTrackEditor {
     gui_ctx: Option<GuiContext>,
-    params: Arc<NeuralMasterParams>,
+    params: Arc<NeuralTrackParams>,
     telemetry: Arc<Telemetry>,
     reference: Arc<ReferenceTarget>,
     spectrum: Spectrum,
     spec_in: Spectrum,
     scope: Vectorscope,
     meters: Meters,
+    tracks: TrackLink,
+    /// Set for the frame after a host resize was adopted into the zoom.
+    resize_pending: bool,
+    /// Time since the meters and spectra last advanced (s), and whether they were still moving.
+    since_advance: f32,
+    active: bool,
+    idle_wake: IdleWake,
 }
 
-impl NiceEguiApp for NeuralMasterEditor {
+/// Shortest time between two analysis steps (s): one per frame at 60 Hz, every other at 120 Hz.
+const MIN_ADVANCE_S: f32 = 0.012;
+
+/// Polls for new audio while nothing on screen moves. baseview neither cancels nor merges delayed
+/// redraws, so asking on every frame would start one more endless timer per mouse event.
+#[derive(Default)]
+struct IdleWake {
+    /// egui time at which the pending timer fires.
+    at: f64,
+}
+
+impl IdleWake {
+    const INTERVAL_S: f64 = 0.2;
+
+    /// Whether to start a timer now. Slack: the timer may fire a little early.
+    fn due(&mut self, now: f64) -> bool {
+        let due = now >= self.at - 0.01;
+        if due {
+            self.at = now + Self::INTERVAL_S;
+        }
+        due
+    }
+}
+
+impl NeuralTrackEditor {
+    /// Step the meters, spectra and scope by `dt`. Returns whether they are still moving.
+    fn advance(&mut self, dt: f32) -> bool {
+        self.since_advance += dt;
+        if self.since_advance < MIN_ADVANCE_S {
+            return self.active;
+        }
+        let dt = std::mem::take(&mut self.since_advance);
+        // No short circuit: every one of them has to advance.
+        self.active = self.spectrum.update(&self.telemetry, dt)
+            | self.spec_in.update_input(&self.telemetry, dt)
+            | self.scope.update(&self.telemetry, dt)
+            | self.meters.step(
+                amp_db(load(&self.telemetry.peak_in)),
+                amp_db(load(&self.telemetry.peak_out)),
+                20.0 * load(&self.telemetry.limiter_gain).max(1e-6).log10(),
+                dt,
+            );
+        self.active
+    }
+
+    fn schedule_repaint(&mut self, ctx: &egui::Context, active: bool) {
+        if active {
+            ctx.request_repaint();
+        } else if !ctx.has_requested_repaint() && self.idle_wake.due(ctx.input(|i| i.time)) {
+            ctx.request_repaint_after(Duration::from_secs_f64(IdleWake::INTERVAL_S));
+        }
+    }
+}
+
+impl NiceEguiApp for NeuralTrackEditor {
     fn build(
         &mut self,
         egui_ctx: egui::Context,
@@ -70,10 +152,8 @@ impl NiceEguiApp for NeuralMasterEditor {
         _frame: &mut nice_plug_egui::Frame,
     ) -> Result<(), nice_plug_egui::baseview::HandlerError> {
         style(&egui_ctx);
-        // egui-baseview resizes the window to match, as it does for a corner drag.
-        if let Ok(zoom) = self.params.editor_zoom.lock() {
-            egui_ctx.set_zoom_factor(zoom.clamp(ZOOM_RANGE.0, ZOOM_RANGE.1));
-        }
+        // The window is created at `SIZE * zoom` already (see `editor_state` in `NeuralTrack`),
+        // so the zoom is left alone here: `window_fits_zoom` derives it from the real window size.
         self.gui_ctx = Some(nice_gui_ctx);
         Ok(())
     }
@@ -83,23 +163,20 @@ impl NiceEguiApp for NeuralMasterEditor {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut nice_plug_egui::Frame) {
+        if self.gui_ctx.is_none() {
+            return;
+        }
+        // The meters, spectra and scope animate from audio-thread data, which egui cannot see change.
+        // `stable_dt` is a guess after a delayed repaint, so take the measured time.
+        let dt = ui.ctx().input(|i| i.unstable_dt.min(0.25));
+        let active = self.advance(dt);
+        self.schedule_repaint(ui.ctx(), active);
         let Some(gui_ctx) = self.gui_ctx.as_ref() else {
             return;
         };
-        // The meters, spectra and scope animate from audio-thread data, which egui cannot see change,
-        // so ask for the next frame every frame. nice-plug-egui paints only on request.
-        ui.ctx().request_repaint();
-        let dt = ui.ctx().input(|i| i.stable_dt);
-        self.spectrum.update(&self.telemetry, dt);
-        self.spec_in.update_input(&self.telemetry, dt);
-        self.scope.update(&self.telemetry, dt);
-        self.meters.step(
-            amp_db(load(&self.telemetry.peak_in)),
-            amp_db(load(&self.telemetry.peak_out)),
-            20.0 * load(&self.telemetry.limiter_gain).max(1e-6).log10(),
-            dt,
-        );
+        let tracks = self.tracks.readings(now_ms());
         let setter = gui_ctx.param_setter();
+        let fits = window_fits_zoom(ui, &self.params, &mut self.resize_pending);
         frame(
             ui,
             &self.params,
@@ -110,12 +187,53 @@ impl NiceEguiApp for NeuralMasterEditor {
             &self.spec_in,
             &self.scope,
             &self.meters,
+            &tracks,
         );
-        resize_corner(ui, &self.params);
+        if fits {
+            resize_corner(ui, &self.params);
+        }
     }
 }
 
-const ZOOM_RANGE: (f32, f32) = (0.75, 2.0);
+pub(crate) const ZOOM_RANGE: (f32, f32) = (0.75, 2.0);
+
+fn base_size() -> egui::Vec2 {
+    vec2(SIZE.0 as f32, SIZE.1 as f32)
+}
+
+/// True while the window is exactly `SIZE * zoom`, which is what the fixed layout and the corner
+/// drag both assume. A host may resize the window behind our back (its own grip, a restored
+/// session), so adopt that size as the new zoom and let the window catch up. Returns `false` on the
+/// frames that change the zoom, so the corner drag does not fight the host.
+fn window_fits_zoom(ui: &mut Ui, p: &NeuralTrackParams, pending: &mut bool) -> bool {
+    let screen = ui.ctx().content_rect();
+    let zoom = ui.ctx().zoom_factor();
+    // A pending frame is the one after an adopted resize: the window still holds the old zoom, so
+    // ask for `SIZE * zoom` again instead of reading the mismatch as another host resize.
+    if *pending {
+        *pending = false;
+        ui.ctx().send_viewport_cmd(egui::ViewportCommand::InnerSize(base_size()));
+        return false;
+    }
+    // The layout is width-driven, so the width is the invariant that keeps egui-baseview's own
+    // resize request (`screen * new zoom`) equal to the window the user dragged.
+    if (screen.width() - SIZE.0 as f32).abs() <= 1.0 || screen.width() < 1.0 {
+        return true;
+    }
+    let fitted = (screen.width() * zoom / SIZE.0 as f32).clamp(ZOOM_RANGE.0, ZOOM_RANGE.1);
+    if (fitted - zoom).abs() > 0.005 {
+        ui.ctx().set_zoom_factor(fitted);
+        *pending = true;
+        if let Ok(mut saved) = p.editor_zoom.lock() {
+            *saved = fitted;
+        }
+    } else {
+        // InnerSize is scaled by the zoom factor at the end of the frame, so the base size asks
+        // for exactly `SIZE * zoom`.
+        ui.ctx().send_viewport_cmd(egui::ViewportCommand::InnerSize(base_size()));
+    }
+    false
+}
 
 /// Window zoom for a pointer `x` (in points at zoom `zoom`) dragged from the bottom-right corner.
 fn zoom_for_pointer(x: f32, zoom: f32) -> f32 {
@@ -124,8 +242,9 @@ fn zoom_for_pointer(x: f32, zoom: f32) -> f32 {
 }
 
 /// Drag handle in the bottom-right corner. The layout is fixed, so resizing scales the whole
-/// editor: egui-baseview resizes the window to `SIZE * zoom` when the zoom factor changes.
-fn resize_corner(ui: &mut Ui, p: &NeuralMasterParams) {
+/// editor: egui-baseview resizes the window to `SIZE * zoom` when the zoom factor changes, and the
+/// host honors that request because the editor declares itself resizable.
+fn resize_corner(ui: &mut Ui, p: &NeuralTrackParams) {
     let screen = ui.ctx().content_rect();
     let rect = Rect::from_min_max(screen.max - vec2(18.0, 18.0), screen.max);
     let resp = ui
@@ -142,17 +261,38 @@ fn resize_corner(ui: &mut Ui, p: &NeuralMasterParams) {
 }
 
 pub(crate) fn create(
-    params: Arc<NeuralMasterParams>,
+    params: Arc<NeuralTrackParams>,
     telemetry: Arc<Telemetry>,
     reference: Arc<ReferenceTarget>,
     editor_state: Arc<EguiEditorState>,
     repaint_notifier: RepaintNotifier,
-) -> Option<EguiEditor<NeuralMasterEditor>> {
+) -> Option<EguiEditor<NeuralTrackEditor>> {
+    // The layout never reflows: the editor scales between 75 % and 200 %, and the host needs to
+    // know that so it honors the corner drag's resize request instead of leaving the window behind
+    // while the content grows.
+    let resize_hint = ResizeHint {
+        can_resize: true,
+        can_resize_horizontally: true,
+        can_resize_vertically: true,
+        preserve_aspect_ratio: true,
+        aspect_ratio_width: SIZE.0 as u32,
+        aspect_ratio_height: SIZE.1 as u32,
+        size_constraints: SizeConstraints::Logical {
+            min_size: Some(LogicalSize::new(
+                SIZE.0 as f32 * ZOOM_RANGE.0,
+                SIZE.1 as f32 * ZOOM_RANGE.0,
+            )),
+            max_size: Some(LogicalSize::new(
+                SIZE.0 as f32 * ZOOM_RANGE.1,
+                SIZE.1 as f32 * ZOOM_RANGE.1,
+            )),
+        },
+    };
     create_egui_editor(
         editor_state,
         repaint_notifier,
-        EguiNiceSettings::new(),
-        NeuralMasterEditor {
+        EguiNiceSettings::new().with_resize_hint(resize_hint),
+        NeuralTrackEditor {
             gui_ctx: None,
             params,
             telemetry,
@@ -161,6 +301,11 @@ pub(crate) fn create(
             spec_in: Spectrum::new(),
             scope: Vectorscope::new(),
             meters: Meters::new(),
+            tracks: TrackLink::default(),
+            resize_pending: false,
+            since_advance: 0.0,
+            active: true,
+            idle_wake: IdleWake::default(),
         },
     )
 }
@@ -173,13 +318,15 @@ fn style(ctx: &egui::Context) {
     visuals.widgets.noninteractive.bg_stroke.color = EDGE;
     visuals.selection.bg_fill = CYAN.gamma_multiply(0.32);
     ctx.set_visuals(visuals);
+    // Selectable labels would swallow drags and show a text cursor.
+    ctx.all_styles_mut(|style| style.interaction.selectable_labels = false);
 }
 
 /// One GUI frame. Returns the rect the content occupies, so a test can check it fits the window.
 #[allow(clippy::too_many_arguments)]
 fn frame(
     ui: &mut egui::Ui,
-    p: &NeuralMasterParams,
+    p: &NeuralTrackParams,
     t: &Telemetry,
     reference: &ReferenceTarget,
     setter: &ParamSetter<'_>,
@@ -187,11 +334,12 @@ fn frame(
     spec_in: &Spectrum,
     scope: &Vectorscope,
     meters: &Meters,
+    tracks: &[Reading],
 ) -> Rect {
     egui::CentralPanel::default()
-        .frame(egui::Frame::default().fill(BG).inner_margin(12.0))
+        .frame(egui::Frame::default().fill(BG).inner_margin(MARGIN))
         .show(ui, |ui| {
-            draw(ui, p, t, reference, setter, spec, spec_in, scope, meters);
+            draw(ui, p, t, reference, setter, spec, spec_in, scope, meters, tracks);
             // The panel stretches min_rect over the whole window, so the cursor is the real bottom.
             Rect::from_min_max(
                 ui.min_rect().min,
@@ -202,7 +350,19 @@ fn frame(
 }
 
 fn small(text: impl Into<String>, color: Color32) -> RichText {
-    RichText::new(text).size(10.0).color(color)
+    RichText::new(text).size(LABEL).color(color)
+}
+
+/// Clicks land on at least `HIT` points around `rect`, whatever size it is drawn at.
+fn hit_area(rect: Rect) -> Rect {
+    rect.expand2(((Vec2::splat(HIT) - rect.size()) * 0.5).max(Vec2::ZERO))
+}
+
+/// Ring around the control that has keyboard focus (Tab moves it).
+fn focus_ring(ui: &Ui, resp: &egui::Response, rect: Rect) {
+    if resp.has_focus() {
+        ui.painter().rect_stroke(rect.expand(2.0), 4.0_f32, Stroke::new(1.5_f32, TEXT), egui::StrokeKind::Outside);
+    }
 }
 
 /// Vertical linear gradient rectangle mesh.
@@ -217,30 +377,18 @@ fn vgrad_rect(painter: &egui::Painter, rect: Rect, top: Color32, bot: Color32) {
     painter.add(egui::Shape::mesh(mesh));
 }
 
-/// Glass rack card with vertical metallic gradient, top specular lip and optional neon accent bar.
-fn glass_panel<R>(
-    ui: &mut Ui,
-    accent: Option<Color32>,
-    head: impl FnOnce(&mut Ui),
-    add: impl FnOnce(&mut Ui) -> R,
-) -> R {
-    let resp = egui::Frame::default()
-        .fill(Color32::TRANSPARENT)
-        .stroke(Stroke::NONE)
-        .inner_margin(9.0)
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            let top_idx = ui.painter().add(egui::Shape::Noop);
-            head(ui);
-            ui.add_space(4.0);
-            let inner = add(ui);
-            (top_idx, inner)
-        });
+/// Rack card: one neutral material lit from the top. Colour stays on the controls inside.
+fn card<R>(ui: &mut Ui, head: impl FnOnce(&mut Ui), add: impl FnOnce(&mut Ui) -> R) -> R {
+    let resp = egui::Frame::default().inner_margin(PAD).show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        let bg_idx = ui.painter().add(egui::Shape::Noop);
+        head(ui);
+        ui.add_space(GAP);
+        (bg_idx, add(ui))
+    });
     let rect = resp.response.rect;
     let (bg_idx, inner) = resp.inner;
-    let p = ui.painter();
 
-    let mut bg_shapes = Vec::with_capacity(5);
     let mut body = egui::Mesh::default();
     body.colored_vertex(rect.left_top(), PANEL_TOP);
     body.colored_vertex(rect.right_top(), PANEL_TOP);
@@ -248,116 +396,107 @@ fn glass_panel<R>(
     body.colored_vertex(rect.right_bottom(), PANEL);
     body.add_triangle(0, 1, 2);
     body.add_triangle(1, 3, 2);
-    bg_shapes.push(egui::Shape::mesh(body));
-
-    if let Some(c) = accent {
-        let glow_rect = Rect::from_min_max(rect.min, pos2(rect.right(), (rect.top() + 26.0).min(rect.bottom())));
-        let mut glow = egui::Mesh::default();
-        glow.colored_vertex(glow_rect.left_top(), c.gamma_multiply(0.14));
-        glow.colored_vertex(glow_rect.right_top(), c.gamma_multiply(0.14));
-        glow.colored_vertex(glow_rect.left_bottom(), Color32::TRANSPARENT);
-        glow.colored_vertex(glow_rect.right_bottom(), Color32::TRANSPARENT);
-        glow.add_triangle(0, 1, 2);
-        glow.add_triangle(1, 3, 2);
-        bg_shapes.push(egui::Shape::mesh(glow));
-    }
-
-    bg_shapes.push(egui::Shape::rect_stroke(
-        rect,
-        3.0_f32,
-        Stroke::new(1.0_f32, EDGE),
-        egui::StrokeKind::Inside,
-    ));
-    bg_shapes.push(egui::Shape::line_segment(
-        [pos2(rect.left() + 2.0, rect.top() + 1.0), pos2(rect.right() - 2.0, rect.top() + 1.0)],
-        Stroke::new(1.0_f32, accent.map_or(SPECULAR, |c| c.gamma_multiply(0.85))),
-    ));
-    p.set(bg_idx, egui::Shape::Vec(bg_shapes));
+    ui.painter().set(
+        bg_idx,
+        egui::Shape::Vec(vec![
+            egui::Shape::mesh(body),
+            egui::Shape::rect_stroke(rect, 4.0_f32, Stroke::new(1.0_f32, EDGE), egui::StrokeKind::Inside),
+            egui::Shape::line_segment(
+                [pos2(rect.left() + 2.0, rect.top() + 1.0), pos2(rect.right() - 2.0, rect.top() + 1.0)],
+                Stroke::new(1.0_f32, SPECULAR),
+            ),
+        ]),
+    );
     inner
 }
 
-fn panel<R>(ui: &mut Ui, title: &str, accent: Option<Color32>, add: impl FnOnce(&mut Ui) -> R) -> R {
-    glass_panel(
-        ui,
-        accent,
-        |ui| {
-            ui.horizontal(|ui| {
-                if let Some(c) = accent {
-                    let (dot, _) = ui.allocate_exact_size(vec2(6.0, 10.0), Sense::hover());
-                    ui.painter().circle_filled(dot.center(), 2.5, c);
-                }
-                ui.label(RichText::new(title).size(10.0).strong().color(DIM));
-            });
-        },
-        add,
-    )
+fn panel<R>(ui: &mut Ui, title: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
+    card(ui, |ui| drop(ui.label(RichText::new(title).size(TITLE).color(TEXT))), add)
 }
 
-/// A module card: glowing accent header, hover explanation, and bypass pill.
-fn module<R>(
+/// A module card: status LED, title with a hover explanation, and bypass pill. `global_byp` dims
+/// it like its own bypass does.
+fn module(
     ui: &mut Ui,
     title: &str,
     tip: &str,
-    accent: Color32,
     bypass: &BoolParam,
+    global_byp: bool,
     setter: &ParamSetter<'_>,
-    add: impl FnOnce(&mut Ui) -> R,
-) -> R {
-    let bypassed = bypass.value();
-    let card_accent = if bypassed { DIM.gamma_multiply(0.45) } else { accent };
+    add: impl FnOnce(&mut Ui, bool),
+) {
+    let bypassed = global_byp || bypass.value();
     let head = |ui: &mut Ui| {
         ui.horizontal(|ui| {
-            let (dot, _) = ui.allocate_exact_size(vec2(7.0, 12.0), Sense::hover());
+            let (dot, _) = ui.allocate_exact_size(vec2(8.0, CONTROL_H), Sense::hover());
             let p = ui.painter();
-            if !bypassed {
-                p.circle_filled(dot.center(), 4.5, accent.gamma_multiply(0.25));
-                p.circle_filled(dot.center(), 2.5, accent);
-            } else {
+            if bypassed {
                 p.circle_stroke(dot.center(), 2.5, Stroke::new(1.0_f32, DIM));
+            } else {
+                p.circle_filled(dot.center(), 4.5, CYAN.gamma_multiply(0.25));
+                p.circle_filled(dot.center(), 2.5, CYAN);
             }
-            ui.label(
-                RichText::new(title)
-                    .size(10.5)
-                    .strong()
-                    .color(if bypassed { DIM } else { TEXT }),
-            )
-            .on_hover_text(tip);
+            ui.label(RichText::new(title).size(TITLE).color(if bypassed { DIM } else { TEXT }))
+                .on_hover_text(tip);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 param_pill(ui, "BYP", bypass, CRIMSON, setter);
             });
         });
     };
-    glass_panel(ui, Some(card_accent), head, add)
+    card(ui, head, |ui| fixed_height(ui, KNOB_ROW_H, |ui| add(ui, bypassed)));
 }
 
-/// Illuminated glass control. `Some(active)` draws a toggle LED, `None` is a one-shot button.
+/// Card content of a set height, so neighbouring cards end on one line.
+fn fixed_height(ui: &mut Ui, height: f32, add: impl FnOnce(&mut Ui)) {
+    let size = vec2(ui.available_width(), height);
+    ui.allocate_ui_with_layout(size, egui::Layout::top_down(egui::Align::Min), |ui| {
+        ui.set_min_size(size);
+        add(ui);
+    });
+}
+
+/// Equal-width knob slots without gaps, so a value like "-12.0 dB" stays on one line.
+fn knob_row<const N: usize>(ui: &mut Ui, mut knob: impl FnMut(&mut Ui, usize)) {
+    ui.spacing_mut().item_spacing.x = 0.0;
+    ui.columns(N, |cols| {
+        for (i, col) in cols.iter_mut().enumerate() {
+            col.vertical_centered(|ui| knob(ui, i));
+        }
+    });
+}
+
+/// Illuminated control, at least `width` wide. `Some(active)` draws a toggle LED, `None` is a
+/// one-shot button.
 fn neon_control(
     ui: &mut Ui,
     label: &str,
     active: Option<bool>,
     enabled: bool,
     accent: Color32,
-    height: f32,
+    width: f32,
 ) -> egui::Response {
-    let font = FontId::proportional(10.0);
-    let galley = ui.painter().layout_no_wrap(label.to_string(), font, TEXT);
+    let galley = ui.painter().layout_no_wrap(label.to_string(), FontId::proportional(LABEL), Color32::PLACEHOLDER);
     let led = active.is_some();
-    let w = galley.size().x + if led { 22.0 } else { 18.0 };
+    let w = (galley.size().x + if led { 24.0 } else { 16.0 }).max(width);
     let sense = if enabled { Sense::click() } else { Sense::hover() };
-    let (rect, resp) = ui.allocate_exact_size(vec2(w, height), sense);
+    let (id, rect) = ui.allocate_space(vec2(w, CONTROL_H));
+    let resp = ui.interact(hit_area(rect), id, sense);
+    focus_ring(ui, &resp, rect);
     let p = ui.painter();
     let hovered = enabled && resp.hovered();
+    let pressed = enabled && resp.is_pointer_button_down_on();
     let on = active.unwrap_or(false);
 
     let (fill, border) = match active {
         Some(on) if on => (
-            accent.gamma_multiply(if hovered { 0.24 } else { 0.16 }),
+            accent.gamma_multiply(if pressed { 0.36 } else if hovered { 0.26 } else { 0.16 }),
             accent.gamma_multiply(0.85),
         ),
+        Some(_) if pressed => (EDGE, SPECULAR),
         Some(_) if hovered => (PANEL_TOP, SPECULAR),
         Some(_) => (WELL, EDGE),
         None if enabled => (
-            accent.gamma_multiply(if hovered { 0.30 } else { 0.20 }),
+            accent.gamma_multiply(if pressed { 0.44 } else if hovered { 0.30 } else { 0.18 }),
             accent.gamma_multiply(if hovered { 1.0 } else { 0.85 }),
         ),
         None => (WELL, EDGE),
@@ -375,7 +514,7 @@ fn neon_control(
         }
     }
     let text_x = if led {
-        rect.left() + 14.0
+        rect.left() + 16.0
     } else {
         rect.center().x - galley.size().x * 0.5
     };
@@ -387,16 +526,6 @@ fn neon_control(
     resp
 }
 
-fn neon_pill(
-    ui: &mut Ui,
-    label: &str,
-    active: bool,
-    accent: Color32,
-    height: f32,
-) -> egui::Response {
-    neon_control(ui, label, Some(active), true, accent, height)
-}
-
 fn param_pill(
     ui: &mut Ui,
     label: &str,
@@ -405,7 +534,7 @@ fn param_pill(
     setter: &ParamSetter<'_>,
 ) {
     let value = param.value();
-    if neon_pill(ui, label, value, accent, 18.0).clicked() {
+    if neon_control(ui, label, Some(value), true, accent, HIT).clicked() {
         setter.begin_set_parameter(param);
         setter.set_parameter(param, !value);
         setter.end_set_parameter(param);
@@ -418,9 +547,9 @@ fn neon_button(
     label: &str,
     enabled: bool,
     accent: Color32,
-    height: f32,
+    width: f32,
 ) -> egui::Response {
-    neon_control(ui, label, None, enabled, accent, height)
+    neon_control(ui, label, None, enabled, accent, width)
 }
 
 /// Multi-pass neon stroke: outer soft bloom, mid glow, bright core.
@@ -443,17 +572,6 @@ fn glow_line(painter: &egui::Painter, pts: &[Pos2], width: f32, glow: Color32, c
     ));
 }
 
-fn spectrum_color(t: f32) -> Color32 {
-    let t = t.clamp(0.0, 1.0);
-    if t < 0.45 {
-        VIOLET.lerp_to_gamma(CYAN, t / 0.45)
-    } else if t < 0.82 {
-        CYAN.lerp_to_gamma(Color32::from_rgb(0x9a, 0xf8, 0xff), (t - 0.45) / 0.37)
-    } else {
-        Color32::from_rgb(0x9a, 0xf8, 0xff).lerp_to_gamma(MAGENTA, (t - 0.82) / 0.18 * 0.65)
-    }
-}
-
 /// Triangulates a vertex-pair strip into a mesh shape.
 fn strip_mesh(mut mesh: egui::Mesh) -> egui::Shape {
     for i in 0..(mesh.vertices.len() as u32 / 2).saturating_sub(1) {
@@ -464,13 +582,13 @@ fn strip_mesh(mut mesh: egui::Mesh) -> egui::Shape {
     egui::Shape::mesh(mesh)
 }
 
-/// Multi-stop luminous spectrum fill from `base_y` up to `points`.
+/// Spectrum fill from `base_y` up to `points`.
 fn spectrum_fill(points: &[Pos2], base_y: f32, height: f32) -> egui::Shape {
     let mut mesh = egui::Mesh::default();
-    let floor_col = VIOLET.gamma_multiply(0.03);
+    let floor_col = SPEC.gamma_multiply(0.04);
     for pt in points {
         let shade = ((base_y - pt.y).max(0.0) / height).clamp(0.0, 1.0);
-        let top_col = spectrum_color(shade).gamma_multiply(0.18 + 0.50 * shade);
+        let top_col = SPEC.gamma_multiply(0.12 + 0.40 * shade);
         mesh.colored_vertex(pos2(pt.x, base_y), floor_col);
         mesh.colored_vertex(*pt, top_col);
     }
@@ -503,7 +621,8 @@ fn arc_points(center: Pos2, radius: f32, a0: f32, a1: f32, steps: usize) -> Vec<
         .collect()
 }
 
-/// Shared single-gesture drag, Shift fine-tune and double-click reset for knobs and sliders.
+/// Shared single-gesture drag, Shift fine-tune and double-click reset for knobs and sliders. With
+/// keyboard focus the arrow keys step 1 % (Shift: finer).
 fn drag_param(
     ui: &Ui,
     resp: &egui::Response,
@@ -540,6 +659,44 @@ fn drag_param(
     if resp.drag_stopped() {
         setter.end_set_parameter(param);
     }
+    if let Some((x, y, fine)) = arrow_keys(ui, resp) {
+        key_step(param, x + y, fine, setter);
+    }
+}
+
+/// Arrow presses on a focused control as `(right - left, up - down, shift)`.
+fn arrow_keys(ui: &Ui, resp: &egui::Response) -> Option<(f32, f32, bool)> {
+    if !resp.has_focus() || resp.dragged() {
+        return None;
+    }
+    // Without the lock egui would take the arrows to move the focus.
+    let arrows = egui::EventFilter { horizontal_arrows: true, vertical_arrows: true, ..Default::default() };
+    ui.memory_mut(|m| m.set_focus_lock_filter(resp.id, arrows));
+    ui.input(|i| {
+        let n = |key| i.num_presses(key) as f32;
+        let x = n(egui::Key::ArrowRight) - n(egui::Key::ArrowLeft);
+        let y = n(egui::Key::ArrowUp) - n(egui::Key::ArrowDown);
+        Some((x, y, i.modifiers.shift))
+    })
+}
+
+/// Move `param` by `presses` steps of 1 % (`fine`: 0.25 %) as one gesture.
+fn key_step(param: &FloatParam, presses: f32, fine: bool, setter: &ParamSetter<'_>) {
+    if presses == 0.0 {
+        return;
+    }
+    let now = param.unmodulated_normalized_value();
+    let step = if !fine {
+        0.01
+    } else if param.preview_plain(now + 0.0025 * presses.signum()) != param.preview_plain(now) {
+        0.0025
+    } else {
+        // 0.25 % is under the parameter's own step (0.1 dB) and would snap back, so take that one.
+        (param.next_normalized_step(now, true) - now).max(now - param.previous_normalized_step(now, true))
+    };
+    setter.begin_set_parameter(param);
+    setter.set_parameter_normalized(param, (now + presses * step).clamp(0.0, 1.0));
+    setter.end_set_parameter(param);
 }
 
 /// Hardware-style illuminated rotary knob with optional AI ghost target indicator.
@@ -558,17 +715,48 @@ fn rotary_knob(
     setter: &ParamSetter<'_>,
 ) -> Rect {
     let active_col = if dimmed { DIM } else { accent };
-    let col_w = diameter.max(36.0);
+    let col_w = diameter.max(ui.available_width().min(64.0));
     ui.allocate_ui_with_layout(vec2(col_w, diameter + 30.0), egui::Layout::top_down(egui::Align::Center), |ui| {
         ui.set_width(col_w);
-        ui.spacing_mut().item_spacing.y = 2.0;
-        ui.label(RichText::new(label).size(9.5).strong().color(DIM));
+        ui.spacing_mut().item_spacing.y = 4.0;
+        ui.label(RichText::new(label).size(LABEL).color(DIM));
 
         let (rect, resp) = ui.allocate_exact_size(vec2(diameter, diameter), Sense::click_and_drag());
-        let resp = resp.on_hover_cursor(egui::CursorIcon::ResizeVertical);
-        drag_param(ui, &resp, id_salt, param, -resp.drag_delta().y, 140.0, setter);
+        let resp = resp.on_hover_cursor(egui::CursorIcon::Grab);
+        // Up or right turns it up, so a drag in any direction moves the knob.
+        let delta = resp.drag_delta();
+        drag_param(ui, &resp, id_salt, param, delta.x - delta.y, 140.0, setter);
+        // Wheel and trackpad scroll too: a wheel notch is 5 %, and each frame's scroll is one gesture.
+        let scroll = if resp.hovered() && !resp.dragged() {
+            ui.input(|i| {
+                i.events
+                    .iter()
+                    .map(|e| match e {
+                        egui::Event::MouseWheel { unit, delta, .. } => {
+                            let points = match unit {
+                                egui::MouseWheelUnit::Point => 1.0,
+                                egui::MouseWheelUnit::Line => 28.0,
+                                egui::MouseWheelUnit::Page => 280.0,
+                            };
+                            (delta.x + delta.y) * points
+                        }
+                        _ => 0.0,
+                    })
+                    .sum::<f32>()
+            })
+        } else {
+            0.0
+        };
+        if scroll != 0.0 {
+            let fine = if ui.input(|i| i.modifiers.shift) { 4.0 } else { 1.0 };
+            let next = (param.unmodulated_normalized_value() + scroll / (560.0 * fine)).clamp(0.0, 1.0);
+            setter.begin_set_parameter(param);
+            setter.set_parameter_normalized(param, next);
+            setter.end_set_parameter(param);
+        }
 
         let norm = param.unmodulated_normalized_value().clamp(0.0, 1.0);
+        focus_ring(ui, &resp, rect);
         let a_start = 0.75 * PI;
         let a_sweep = 1.5 * PI;
         let angle = |n: f32| a_start + n.clamp(0.0, 1.0) * a_sweep;
@@ -613,7 +801,7 @@ fn rotary_knob(
             glow_line(p, &arc, 2.5, active_col, active_col);
         }
 
-        if let Some(ai) = ai_plain {
+        if let Some(ai) = ai_plain.filter(|_| !dimmed) {
             let an = param.preview_normalized(ai).clamp(0.0, 1.0);
             let aa = angle(an);
             let marker = pos2(c.x + (outer_r + 3.5) * aa.cos(), c.y + (outer_r + 3.5) * aa.sin());
@@ -642,14 +830,14 @@ fn rotary_knob(
         ui.label(
             RichText::new(val_text)
                 .monospace()
-                .size(10.0)
-                .color(if hovered { TEXT } else if dimmed { DIM } else { active_col }),
+                .size(LABEL)
+                .color(if dimmed { DIM } else { TEXT }),
         );
         rect
     }).inner
 }
 
-/// Sleek glowing horizontal slider with embedded monospace readout.
+/// Horizontal slider with its readout to the right of the track. Returns the track.
 fn neon_slider(
     ui: &mut Ui,
     id_salt: &str,
@@ -658,13 +846,17 @@ fn neon_slider(
     width: f32,
     setter: &ParamSetter<'_>,
 ) -> Rect {
-    let (rect, resp) = ui.allocate_exact_size(vec2(width, 18.0), Sense::click_and_drag());
-    let resp = resp.on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
+    let (id, rect) = ui.allocate_space(vec2(width, 16.0));
+    let resp = ui
+        .interact(hit_area(rect), id, Sense::click_and_drag())
+        .on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
+    focus_ring(ui, &resp, rect);
     drag_param(ui, &resp, id_salt, param, resp.drag_delta().x, width, setter);
 
     // A click without movement never triggers drag_param, so jump to the pointer here.
-    if resp.clicked() && !resp.double_clicked() && !resp.drag_stopped() {
-        let x = resp.interact_pointer_pos().map_or(rect.left(), |p| p.x);
+    // Space and Enter also count as a click, but have no position to jump to.
+    let click = resp.interact_pointer_pos().filter(|_| resp.clicked() && !resp.double_clicked() && !resp.drag_stopped());
+    if let Some(Pos2 { x, .. }) = click {
         let next = ((x - rect.left()) / rect.width()).clamp(0.0, 1.0);
         setter.begin_set_parameter(param);
         setter.set_parameter_normalized(param, next);
@@ -695,11 +887,12 @@ fn neon_slider(
         [pos2(fill_x, rect.top() + 2.0), pos2(fill_x, rect.bottom() - 2.0)],
         Stroke::new(2.0_f32, TEXT),
     );
-    p.text(
-        rect.center(),
-        Align2::CENTER_CENTER,
+    let (value, _) = ui.allocate_exact_size(vec2(56.0, 16.0), Sense::hover());
+    ui.painter().text(
+        value.left_center(),
+        Align2::LEFT_CENTER,
         param.normalized_value_to_string(norm, true),
-        FontId::monospace(10.0),
+        FontId::monospace(LABEL),
         TEXT,
     );
     rect
@@ -721,14 +914,9 @@ fn amp_db(amplitude: f32) -> f32 {
     }
 }
 
-/// Magnitude of the chain's three-band biquad EQ at `f`.
-fn eq_db(f: f32, low_db: f32, mid_db: f32, high_db: f32, sample_rate: f32) -> f32 {
-    neural_master_dsp::eq_response_db(f, low_db, mid_db, high_db, sample_rate)
-}
-
 fn eq_display(
     ui: &mut Ui,
-    p: &NeuralMasterParams,
+    p: &NeuralTrackParams,
     t: &Telemetry,
     setter: &ParamSetter<'_>,
     spec: &Spectrum,
@@ -754,8 +942,8 @@ fn eq_display(
         let frac = (db - SPEC_FLOOR_DB) / (SPEC_CEIL_DB - SPEC_FLOOR_DB);
         rect.bottom() - frac.clamp(0.0, 1.0) * rect.height()
     };
-    let font = FontId::proportional(9.5);
-    let mono = FontId::monospace(9.0);
+    let font = FontId::proportional(LABEL);
+    let mono = FontId::monospace(LABEL);
 
     for decade in [10.0, 100.0, 1000.0, 10_000.0_f32] {
         for m in 1..10 {
@@ -803,21 +991,15 @@ fn eq_display(
 
     let mut wake = egui::Mesh::default();
     for (sp, pk) in spec_pts.iter().zip(&peak_pts) {
-        wake.colored_vertex(*pk, CYAN.gamma_multiply(0.09));
+        wake.colored_vertex(*pk, SPEC.gamma_multiply(0.09));
         wake.colored_vertex(*sp, Color32::TRANSPARENT);
     }
     painter.add(strip_mesh(wake));
 
-    glow_line(
-        &painter,
-        &spec_pts,
-        1.5,
-        VIOLET.lerp_to_gamma(CYAN, 0.5),
-        Color32::from_rgb(0x9a, 0xf6, 0xff),
-    );
+    painter.add(egui::Shape::line(spec_pts, Stroke::new(1.4_f32, SPEC)));
     painter.add(egui::Shape::line(
         peak_pts,
-        Stroke::new(1.0_f32, CYAN.gamma_multiply(0.45)),
+        Stroke::new(1.0_f32, SPEC.gamma_multiply(0.5)),
     ));
 
     let hud_badge = |right_top: Pos2, txt: String, accent: Color32, text_col: Color32| {
@@ -849,7 +1031,7 @@ fn eq_display(
         if peak_db > SPEC_FLOOR_DB + 2.0 {
             let pf = spectrum::freq(peak_i);
             let pt = pos2(x(pf), sy(peak_db));
-            painter.circle_filled(pt, 5.0, MAGENTA.gamma_multiply(0.28));
+            painter.circle_filled(pt, 5.0, SPEC.gamma_multiply(0.35));
             painter.circle_filled(pt, 2.2, TEXT);
             let f_txt = if pf >= 1000.0 {
                 format!("{:.2}k", pf / 1000.0)
@@ -857,75 +1039,24 @@ fn eq_display(
                 format!("{pf:.0}")
             };
             hud_badge(
-                pos2(rect.right() - 28.0, rect.top() + 17.0),
+                pos2(rect.right() - 36.0, rect.top() + 8.0),
                 format!("PEAK {f_txt} Hz  {peak_db:.1} dB"),
-                MAGENTA,
-                MAGENTA.lerp_to_gamma(TEXT, 0.4),
+                SPEC,
+                TEXT,
             );
         }
     }
 
-    let bands = [
-        ("LOW", &t.low, 20.0, 200.0, CYAN),
-        ("MID", &t.mid, 200.0, 4000.0, VIOLET),
-        ("HIGH", &t.high, 4000.0, 20_000.0, EMERALD),
-    ];
-    for (name, field, f0, f1, col) in bands {
-        let v = load(field).clamp(0.0, 1.0);
-        let top = rect.bottom() - v * rect.height() * 0.28;
-        let bar = Rect::from_min_max(pos2(x(f0) + 1.0, top), pos2(x(f1) - 1.0, rect.bottom()));
-        vgrad_rect(&painter, bar, col.gamma_multiply(0.14), col.gamma_multiply(0.02));
-        painter.line_segment(
-            [pos2(bar.left(), bar.top()), pos2(bar.right(), bar.top())],
-            Stroke::new(1.5_f32, col.gamma_multiply(0.65)),
-        );
-        painter.text(
-            pos2(bar.center().x, rect.bottom() - 4.0),
-            Align2::CENTER_BOTTOM,
-            format!("{name} {:.0}%", v * 100.0),
-            font.clone(),
-            col.lerp_to_gamma(TEXT, 0.4),
-        );
-    }
-
-    for (f, label) in [
-        (50.0, "50"),
-        (100.0, "100"),
-        (200.0, "200"),
-        (500.0, "500"),
-        (1000.0, "1k"),
-        (2000.0, "2k"),
-        (5000.0, "5k"),
-        (10_000.0, "10k"),
-    ] {
-        painter.text(
-            pos2(x(f) + 3.0, rect.top() + 3.0),
-            Align2::LEFT_TOP,
-            label,
-            mono.clone(),
-            DIM,
-        );
-    }
-    for db in [-40.0, -60.0, -80.0_f32] {
-        painter.text(
-            pos2(rect.left() + 4.0, sy(db) - 1.0),
-            Align2::LEFT_BOTTOM,
-            format!("{db:.0}"),
-            mono.clone(),
-            VIOLET.lerp_to_gamma(CYAN, 0.5).gamma_multiply(0.8),
-        );
-    }
-    for db in [-12.0, -6.0, 0.0, 6.0, 12.0_f32] {
-        painter.text(
-            pos2(rect.right() - 4.0, y(db) - 1.0),
-            Align2::RIGHT_BOTTOM,
-            format!("{db:+.0}"),
-            mono.clone(),
-            CYAN.gamma_multiply(0.75),
-        );
-    }
-
-    let manual = [p.low_db.value(), p.mid_db.value(), p.high_db.value()];
+    let manual = neural_track_dsp::ChainParams {
+        low_db: p.low_db.value(),
+        mid_db: p.mid_db.value(),
+        high_db: p.high_db.value(),
+        low_hz: p.low_freq.value(),
+        mid_hz: p.mid_freq.value(),
+        mid_q: p.mid_q.value(),
+        high_hz: p.high_freq.value(),
+        ..Default::default()
+    };
     // The fitted tone-target gains; the model itself no longer predicts EQ.
     let fitted: [f32; N_BANDS] = std::array::from_fn(|k| load(&t.eq_bands[k]));
     let eq_bypassed = p.bypass.value() || p.bypass_eq.value();
@@ -936,13 +1067,13 @@ fn eq_display(
     };
     // Total EQ = the user's three-band trim plus the fitted ten-band curve, both series
     // cascades, so their dB responses add.
-    let curve = |g: [f32; 3], b: &[f32; N_BANDS]| -> Vec<Pos2> {
+    let curve = |g: &neural_track_dsp::ChainParams, b: &[f32; N_BANDS]| -> Vec<Pos2> {
         (0..POINTS)
             .map(|i| {
                 let f = 20.0 * 1000f32.powf(i as f32 / (POINTS - 1) as f32);
                 pos2(
                     x(f),
-                    y((eq_db(f, g[0], g[1], g[2], sample_rate)
+                    y((neural_track_dsp::eq_response_db(f, g, sample_rate)
                         + bands_response_db(f, b, sample_rate))
                     .clamp(-DB_RANGE, DB_RANGE)),
                 )
@@ -950,7 +1081,7 @@ fn eq_display(
             .collect()
     };
 
-    let applied_pts = curve(manual, &bands);
+    let applied_pts = curve(&manual, &bands);
     if !eq_bypassed {
         painter.add(fill_between(
             &applied_pts,
@@ -961,7 +1092,7 @@ fn eq_display(
         ));
     }
     if bands.iter().any(|g| g.abs() > 0.05) {
-        let curve_pts = curve([0.0; 3], &bands);
+        let curve_pts = curve(&neural_track_dsp::ChainParams::default(), &bands);
         painter.extend(egui::Shape::dashed_line(
             &curve_pts,
             Stroke::new(3.5_f32, AMBER.gamma_multiply(0.18)),
@@ -981,59 +1112,129 @@ fn eq_display(
         glow_line(&painter, &applied_pts, 1.8, CYAN, Color32::from_rgb(0xb8, 0xf8, 0xff));
     }
 
+    // Axis labels sit on a dark plate, over the traces that run through them.
+    let axis_label = |pos: Pos2, align: Align2, text: String, color: Color32| {
+        let galley = painter.layout_no_wrap(text, mono.clone(), color);
+        let at = align.anchor_size(pos, galley.size());
+        painter.rect_filled(at.expand2(vec2(2.0, 0.0)), 2.0_f32, WELL.gamma_multiply(0.9));
+        painter.galley(at.min, galley, color);
+    };
+    for (f, label) in [
+        (50.0, "50"),
+        (100.0, "100"),
+        (200.0, "200"),
+        (500.0, "500"),
+        (1000.0, "1k"),
+        (2000.0, "2k"),
+        (5000.0, "5k"),
+        (10_000.0, "10k"),
+    ] {
+        axis_label(pos2(x(f), rect.bottom() - 4.0), Align2::CENTER_BOTTOM, label.to_string(), DIM);
+    }
+    for db in [-20.0, -40.0, -60.0_f32] {
+        axis_label(pos2(rect.left() + 6.0, sy(db)), Align2::LEFT_CENTER, format!("{db:.0}"), SPEC);
+    }
+    for db in [-12.0, -6.0, 0.0, 6.0, 12.0_f32] {
+        let text = if db == 0.0 { "0".to_string() } else { format!("{db:+.0}") };
+        axis_label(pos2(rect.right() - 6.0, y(db)), Align2::RIGHT_CENTER, text, CYAN.gamma_multiply(0.75));
+    }
+
+    // Each node is a gain (up/down) and a frequency (left/right), by drag or by arrow keys; scroll on
+    // the mid node sets Q.
     let nodes = [
-        ("LOW", &p.low_db, 60.0),
-        ("MID", &p.mid_db, 900.0),
-        ("HIGH", &p.high_db, 8_000.0),
+        ("LOW", &p.low_db, &p.low_freq),
+        ("MID", &p.mid_db, &p.mid_freq),
+        ("HIGH", &p.high_db, &p.high_freq),
     ];
-    for (i, (band_name, param, f)) in nodes.into_iter().enumerate() {
-        let center = pos2(x(f), y(param.value().clamp(-DB_RANGE, DB_RANGE)));
+    let mut badge = None;
+    for (i, (band_name, param, freq)) in nodes.into_iter().enumerate() {
+        let center = pos2(x(freq.value()), y(param.value().clamp(-DB_RANGE, DB_RANGE)));
         let resp = ui
             .interact(
-                Rect::from_center_size(center, vec2(20.0, 20.0)),
+                Rect::from_center_size(center, Vec2::splat(HIT)),
                 egui::Id::unique(("eq-node", i)),
                 Sense::click_and_drag(),
             )
-            .on_hover_cursor(egui::CursorIcon::ResizeVertical);
+            .on_hover_cursor(egui::CursorIcon::Move);
         if resp.drag_started() || resp.double_clicked() {
             setter.begin_set_parameter(param);
+            setter.begin_set_parameter(freq);
         }
         if let (true, Some(pos)) = (resp.dragged(), resp.interact_pointer_pos()) {
             setter.set_parameter(
                 param,
                 (rect.center().y - pos.y) / (rect.height() * 0.5) * DB_RANGE,
             );
+            setter.set_parameter(freq, inv_x(pos.x));
         }
         if resp.double_clicked() {
             setter.set_parameter(param, param.default_plain_value());
+            setter.set_parameter(freq, freq.default_plain_value());
+            if i == 1 {
+                setter.begin_set_parameter(&p.mid_q);
+                setter.set_parameter(&p.mid_q, p.mid_q.default_plain_value());
+                setter.end_set_parameter(&p.mid_q);
+            }
         }
         if resp.drag_stopped() || resp.double_clicked() {
             setter.end_set_parameter(param);
+            setter.end_set_parameter(freq);
         }
-        let active = resp.hovered() || resp.dragged();
+        if i == 1 && resp.hovered() && !resp.dragged() {
+            let scroll = ui.input(|inp| {
+                inp.events
+                    .iter()
+                    .map(|e| match e {
+                        egui::Event::MouseWheel { unit, delta, .. } => {
+                            delta.y * if *unit == egui::MouseWheelUnit::Point { 1.0 } else { 28.0 }
+                        }
+                        _ => 0.0,
+                    })
+                    .sum::<f32>()
+            });
+            if scroll != 0.0 {
+                // Up narrows: 140 points double the Q.
+                let q = p.mid_q.value() * (scroll / 140.0).exp2();
+                setter.begin_set_parameter(&p.mid_q);
+                setter.set_parameter(&p.mid_q, q);
+                setter.end_set_parameter(&p.mid_q);
+            }
+        }
+        if let Some((x, y, fine)) = arrow_keys(ui, &resp) {
+            key_step(param, y, fine, setter);
+            key_step(freq, x, fine, setter);
+        }
+        let active = resp.hovered() || resp.dragged() || resp.has_focus();
+        let ring = if active { TEXT } else if eq_bypassed { DIM } else { CYAN };
         if active {
             painter.line_segment(
                 [center, pos2(center.x, y(0.0))],
                 Stroke::new(1.0_f32, CYAN.gamma_multiply(0.5)),
             );
         }
-        painter.circle_filled(center, if active { 11.0 } else { 8.0 }, CYAN.gamma_multiply(0.22));
+        painter.circle_filled(center, if active { 11.0 } else { 8.0 }, ring.gamma_multiply(0.22));
         painter.circle(
             center,
             if active { 6.5 } else { 5.0 },
             WELL,
-            Stroke::new(2.0_f32, if active { TEXT } else { CYAN }),
+            Stroke::new(2.0_f32, ring),
         );
-        painter.circle_filled(center, 2.0, if active { TEXT } else { CYAN });
+        painter.circle_filled(center, 2.0, ring);
+        focus_ring(ui, &resp, Rect::from_center_size(center, Vec2::splat(20.0)));
         if active {
-            let badge_pos = pos2(center.x, center.y - 14.0);
-            painter.text(
-                badge_pos,
-                Align2::CENTER_BOTTOM,
-                format!("{band_name} {:+.1} dB", param.value()),
-                mono.clone(),
-                TEXT,
-            );
+            let f = freq.value();
+            let hz = if f >= 1000.0 { format!("{:.2} kHz", f / 1000.0) } else { format!("{f:.0} Hz") };
+            let mut text = format!("{band_name} {:+.1} dB  {hz}", param.value());
+            if i == 1 {
+                text += &format!("  Q {:.2}", p.mid_q.value());
+            }
+            let galley = painter.layout_no_wrap(text, mono.clone(), TEXT);
+            // Above the node, or below it at the top edge, and never past the sides.
+            let size = galley.size();
+            let left = (center.x - size.x * 0.5).clamp(rect.left() + 4.0, rect.right() - size.x - 4.0);
+            let above = center.y - 14.0 - size.y;
+            let top = if above > rect.top() + 24.0 { above } else { center.y + 14.0 };
+            badge = Some((pos2(left, top), galley));
         }
     }
 
@@ -1044,7 +1245,7 @@ fn eq_display(
             painter.line_segment([pos2(rect.left(), hover.y), pos2(rect.right(), hover.y)], Stroke::new(1.0_f32, cross_col));
             let hf = inv_x(hover.x);
             let spec_db_at = SPEC_CEIL_DB - ((hover.y - rect.top()) / rect.height()) * (SPEC_CEIL_DB - SPEC_FLOOR_DB);
-            let eq_at = eq_db(hf, manual[0], manual[1], manual[2], sample_rate)
+            let eq_at = neural_track_dsp::eq_response_db(hf, &manual, sample_rate)
                 + bands_response_db(hf, &bands, sample_rate);
             let f_label = if hf >= 1000.0 {
                 format!("{:.2} kHz", hf / 1000.0)
@@ -1052,7 +1253,7 @@ fn eq_display(
                 format!("{hf:.0} Hz")
             };
             hud_badge(
-                pos2(rect.right() - 28.0, rect.top() + 36.0),
+                pos2(rect.right() - 36.0, rect.top() + 28.0),
                 format!("{f_label}   {spec_db_at:.1} dBFS   EQ {eq_at:+.1} dB"),
                 CYAN,
                 TEXT,
@@ -1060,37 +1261,52 @@ fn eq_display(
         }
     }
 
-    let legend = painter.text(
-        pos2(rect.left() + 28.0, rect.top() + 18.0),
-        Align2::LEFT_TOP,
-        if eq_bypassed { "○ EQ BYPASSED" } else { "● APPLIED EQ" },
-        font.clone(),
-        if eq_bypassed { DIM } else { CYAN },
-    );
-    painter.text(
-        pos2(legend.right() + 10.0, legend.top()),
-        Align2::LEFT_TOP,
-        "┅ TONE TARGET",
-        font,
-        AMBER,
-    );
+    // Swatches are drawn: the bundled fonts have no glyphs for them.
+    let (left, top) = (rect.left() + 8.0, rect.top() + 14.0);
+    let (name, color) = if eq_bypassed { ("EQ BYPASSED", DIM) } else { ("APPLIED EQ", CYAN) };
+    painter.line_segment([pos2(left, top), pos2(left + 16.0, top)], Stroke::new(2.0_f32, color));
+    let legend = painter.text(pos2(left + 20.0, top), Align2::LEFT_CENTER, name, font.clone(), color);
+    let left = legend.right() + 12.0;
+    painter.extend(egui::Shape::dashed_line(
+        &[pos2(left, top), pos2(left + 16.0, top)],
+        Stroke::new(2.0_f32, AMBER),
+        4.0,
+        2.0,
+    ));
+    painter.text(pos2(left + 20.0, top), Align2::LEFT_CENTER, "TONE TARGET", font, AMBER);
+
+    if let Some((at, galley)) = badge {
+        painter.rect_filled(Rect::from_min_size(at, galley.size()).expand2(vec2(4.0, 2.0)), 2.0_f32, WELL);
+        painter.galley(at, galley, TEXT);
+    }
 
     let delta = |f: f32| bands_response_db(f, &bands, sample_rate);
-    ui.label(small(
-        format!(
-            "TONE DELTA 100 Hz {:+.1}   1 kHz {:+.1}   10 kHz {:+.1} dB     SPECTRUM dBFS (L) · EQ dB (R)",
-            delta(100.0),
-            delta(1000.0),
-            delta(10_000.0)
-        ),
-        DIM,
-    ));
+    let share = |field: &AtomicF32| load(field).clamp(0.0, 1.0) * 100.0;
+    ui.horizontal(|ui| {
+        ui.label(small(
+            format!("ENERGY  Low {:.0}%  Mid {:.0}%  High {:.0}%", share(&t.low), share(&t.mid), share(&t.high)),
+            DIM,
+        ))
+        .on_hover_text("Share of the input's energy below 200 Hz, up to 4 kHz, and above.");
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(small(
+                format!(
+                    "TONE DELTA dB  100 Hz {:+.1}  1 kHz {:+.1}  10 kHz {:+.1}",
+                    delta(100.0),
+                    delta(1000.0),
+                    delta(10_000.0)
+                ),
+                DIM,
+            ))
+            .on_hover_text("Left axis: spectrum in dBFS. Right axis: EQ gain in dB.");
+        });
+    });
 }
 
 /// Copies the model's glue/width/gain staging into the manual controls and zeroes strength. The
 /// EQ knobs are left alone: tone is the fitted ten-band curve, which keeps following the
 /// measurement, so there is nothing to bake into three knobs.
-fn apply_ai(p: &NeuralMasterParams, t: &Telemetry, setter: &ParamSetter<'_>) {
+fn apply_ai(p: &NeuralTrackParams, t: &Telemetry, setter: &ParamSetter<'_>) {
     let set = |param: &FloatParam, value: f32| {
         setter.begin_set_parameter(param);
         setter.set_parameter(param, value);
@@ -1114,6 +1330,9 @@ struct FactoryPreset {
     ai_strength: f32,
     glue: f32,
     width: f32,
+    clip: f32,
+    mb_amount: f32,
+    dyn_tone: f32,
 }
 
 const FACTORY_PRESETS: [FactoryPreset; 3] = [
@@ -1124,6 +1343,9 @@ const FACTORY_PRESETS: [FactoryPreset; 3] = [
         ai_strength: 0.8,
         glue: 0.35,
         width: 1.0,
+        clip: 0.2,
+        mb_amount: 0.3,
+        dyn_tone: 0.5,
     },
     FactoryPreset {
         name: "CLUB",
@@ -1132,6 +1354,9 @@ const FACTORY_PRESETS: [FactoryPreset; 3] = [
         ai_strength: 0.85,
         glue: 0.6,
         width: 1.15,
+        clip: 0.6,
+        mb_amount: 0.5,
+        dyn_tone: 0.5,
     },
     FactoryPreset {
         name: "GENTLE",
@@ -1140,10 +1365,13 @@ const FACTORY_PRESETS: [FactoryPreset; 3] = [
         ai_strength: 0.5,
         glue: 0.1,
         width: 1.0,
+        clip: 0.0,
+        mb_amount: 0.1,
+        dyn_tone: 0.3,
     },
 ];
 
-fn apply_preset(p: &NeuralMasterParams, preset: &FactoryPreset, setter: &ParamSetter<'_>) {
+fn apply_preset(p: &NeuralTrackParams, preset: &FactoryPreset, setter: &ParamSetter<'_>) {
     let set = |param: &FloatParam, value: f32| {
         setter.begin_set_parameter(param);
         setter.set_parameter(param, value);
@@ -1154,6 +1382,9 @@ fn apply_preset(p: &NeuralMasterParams, preset: &FactoryPreset, setter: &ParamSe
     set(&p.ai_strength, preset.ai_strength);
     set(&p.glue, preset.glue);
     set(&p.width, preset.width);
+    set(&p.clip, preset.clip);
+    set(&p.mb_amount, preset.mb_amount);
+    set(&p.dyn_tone, preset.dyn_tone);
 }
 
 const REF_STATUS_ID: &str = "reference-status";
@@ -1204,8 +1435,11 @@ fn read_reference_wav(path: &std::path::Path) -> Result<ReferenceWav, String> {
     }
     let (tag, channels, sample_rate, bits) = fmt.ok_or("missing fmt chunk")?;
     let (start, end) = data.ok_or("missing data chunk")?;
-    if !(1..=2).contains(&channels) || sample_rate == 0 {
+    if !(1..=2).contains(&channels) {
         return Err(format!("unsupported channel count {channels}"));
+    }
+    if !(8_000..=384_000).contains(&sample_rate) {
+        return Err(format!("unsupported sample rate {sample_rate}"));
     }
     let width = (bits / 8) as usize;
     if width == 0 {
@@ -1237,6 +1471,9 @@ fn read_reference_wav(path: &std::path::Path) -> Result<ReferenceWav, String> {
                 }
                 _ => return Err(format!("unsupported WAV format {tag}/{bits}")),
             };
+            if !slot.is_finite() {
+                return Err("reference has NaN or infinite samples".into());
+            }
         }
         if channels == 1 {
             frame[1] = frame[0];
@@ -1261,10 +1498,16 @@ fn analyze_reference(path: &std::path::Path) -> Result<[f32; N_BANDS], String> {
         analyzer.process_sample(frame[0], frame[1]);
         tone.process(frame[0], frame[1]);
     }
-    if analyzer.snapshot().loudness_db <= -39.5 {
+    let loudness_db = analyzer.snapshot().loudness_db;
+    let bands = tone.integrated().db;
+    // Finite but absurd samples can still overflow the meters, and the audio thread gets the bands.
+    if !loudness_db.is_finite() || !bands.iter().all(|b| b.is_finite()) {
+        return Err("reference level is out of range".into());
+    }
+    if loudness_db <= -39.5 {
         return Err("reference is silent or below the analyzer floor".into());
     }
-    Ok(tone.integrated().db)
+    Ok(bands)
 }
 
 /// Compact ten-band target curve: one bar per band, -40 dB at the floor.
@@ -1332,7 +1575,7 @@ fn band_summary(bands: &[f32; N_BANDS]) -> String {
 
 fn handle_reference_drop(
     ui: &Ui,
-    p: &NeuralMasterParams,
+    p: &NeuralTrackParams,
     reference: &ReferenceTarget,
     setter: &ParamSetter<'_>,
 ) {
@@ -1382,6 +1625,8 @@ fn level_color(db: f32) -> Color32 {
     }
 }
 
+const METER_COL_W: f32 = 52.0;
+
 fn meter_column(
     ui: &mut Ui,
     label: &str,
@@ -1391,28 +1636,28 @@ fn meter_column(
     paint: impl FnOnce(&egui::Painter, Rect),
 ) {
     ui.vertical(|ui| {
-        ui.set_width(42.0);
+        ui.set_width(METER_COL_W);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
-            ui.label(RichText::new(label).size(9.5).strong().color(DIM));
+            ui.label(RichText::new(label).size(LABEL).color(if clip_lit == Some(true) { CRIMSON } else { DIM }));
             if let Some(lit) = clip_lit {
                 let (led, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
                 let p = ui.painter();
                 if lit {
-                    p.circle_filled(led.center(), 4.5, CRIMSON.gamma_multiply(0.35));
-                    p.circle_filled(led.center(), 2.5, CRIMSON);
+                    p.circle_filled(led.center(), 5.0, CRIMSON.gamma_multiply(0.35));
+                    p.circle_filled(led.center(), 3.5, CRIMSON);
                 } else {
                     p.circle_filled(led.center(), 2.0, EDGE);
                 }
             }
         });
-        let (rect, _) = ui.allocate_exact_size(vec2(42.0, METER_H), Sense::hover());
-        let bar = Rect::from_min_size(rect.min, vec2(18.0, METER_H));
+        let (rect, _) = ui.allocate_exact_size(vec2(METER_COL_W, METER_H), Sense::hover());
+        let bar = Rect::from_min_size(rect.min, vec2(24.0, METER_H));
         let painter = ui.painter_at(rect);
         painter.rect_filled(bar.expand(1.0), 2.0_f32, WELL);
         painter.rect_stroke(bar.expand(1.0), 2.0_f32, Stroke::new(1.0_f32, EDGE), egui::StrokeKind::Inside);
         paint(&painter, bar);
-        ui.label(RichText::new(value).monospace().size(10.0).color(value_color));
+        ui.label(RichText::new(value).monospace().size(LABEL).color(value_color));
     });
 }
 
@@ -1425,7 +1670,7 @@ fn scale_mark(painter: &egui::Painter, bar: Rect, y: f32, text: String) {
         pos2(bar.right() + 4.0, y),
         Align2::LEFT_CENTER,
         text,
-        FontId::monospace(8.0),
+        FontId::monospace(CAPTION),
         DIM,
     );
 }
@@ -1449,7 +1694,7 @@ fn level_meter(ui: &mut Ui, label: &str, db: f32, hold: f32) {
         "--".to_string()
     };
     let clip = hold > -0.3;
-    let value_color = if hold > -0.5 { CRIMSON } else { TEXT };
+    let value_color = if clip { CRIMSON } else { TEXT };
     meter_column(ui, label, value, value_color, Some(clip), |painter, bar| {
         let y = |db: f32| bar.bottom() - bar.height() * ((db + 60.0) / 60.0).clamp(0.0, 1.0);
         painter.add(level_strip(bar, y, 0.0, 0.12));
@@ -1505,10 +1750,16 @@ fn gr_meter(ui: &mut Ui, gr_db: f32) {
     );
 }
 
-fn history_graph(ui: &mut Ui, p: &NeuralMasterParams, t: &Telemetry) {
+fn history_graph(ui: &mut Ui, p: &NeuralTrackParams, t: &Telemetry) {
     const TOP_LUFS: f32 = -6.0;
     const BOTTOM_LUFS: f32 = -36.0;
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), HIST_H), Sense::hover());
+    // The legend has its own row, because the target line crosses the whole plot.
+    ui.horizontal(|ui| {
+        for (text, color) in [("IN", DIM), ("OUT (PRE-MATCH)", CYAN), ("TARGET", AMBER)] {
+            ui.label(small(text, color));
+        }
+    });
+    let (rect, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 3.0_f32, WELL);
     painter.rect_stroke(rect, 3.0_f32, Stroke::new(1.0_f32, EDGE), egui::StrokeKind::Inside);
@@ -1518,13 +1769,13 @@ fn history_graph(ui: &mut Ui, p: &NeuralMasterParams, t: &Telemetry) {
         rect.top() + frac * rect.height()
     };
     let x = |i: usize| rect.left() + i as f32 / (HIST_LEN - 1) as f32 * rect.width();
-    let mono = FontId::monospace(9.0);
+    let mono = FontId::monospace(LABEL);
     for lufs in [-12.0, -18.0, -24.0, -30.0_f32] {
         painter.line_segment(
             [pos2(rect.left(), y(lufs)), pos2(rect.right(), y(lufs))],
             Stroke::new(1.0_f32, EDGE.gamma_multiply(0.6)),
         );
-        if lufs % 12.0 == 0.0 {
+        if lufs % 12.0 == 0.0 && (lufs - p.target_lufs.value()).abs() > 4.0 {
             painter.text(
                 pos2(rect.left() + 4.0, y(lufs) - 1.0),
                 Align2::LEFT_BOTTOM,
@@ -1575,40 +1826,28 @@ fn history_graph(ui: &mut Ui, p: &NeuralMasterParams, t: &Telemetry) {
             }
         }
     }
-    let mut right = rect.right() - 6.0;
-    let font = FontId::proportional(9.5);
-    for (text, color) in [("TARGET", AMBER), ("OUT (PRE-MATCH)", CYAN), ("IN", DIM)] {
-        let label = painter.text(
-            pos2(right, rect.top() + 3.0),
-            Align2::RIGHT_TOP,
-            text,
-            font.clone(),
-            color,
-        );
-        right = label.left() - 10.0;
-    }
 }
 
 /// Recessed OLED metric readout tile in the I/O rail.
 fn oled_metric(ui: &mut Ui, label: &str, value: String, color: Color32, alert: Option<Color32>) -> egui::Response {
     let w = ui.available_width();
-    let (rect, resp) = ui.allocate_exact_size(vec2(w, 32.0), Sense::hover());
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, 38.0), Sense::hover());
     let p = ui.painter();
     p.rect_filled(rect, 3.0_f32, WELL);
     let border = alert.unwrap_or(EDGE);
     p.rect_stroke(rect, 3.0_f32, Stroke::new(1.0_f32, border), egui::StrokeKind::Inside);
     p.text(
-        pos2(rect.left() + 6.0, rect.top() + 3.0),
+        pos2(rect.left() + 8.0, rect.top() + 4.0),
         Align2::LEFT_TOP,
         label,
-        FontId::proportional(8.5),
+        FontId::proportional(CAPTION),
         alert.unwrap_or(DIM),
     );
     p.text(
-        pos2(rect.left() + 6.0, rect.bottom() - 3.0),
+        pos2(rect.left() + 8.0, rect.bottom() - 4.0),
         Align2::LEFT_BOTTOM,
         value,
-        FontId::monospace(12.0),
+        FontId::monospace(VALUE),
         color,
     );
     resp
@@ -1616,7 +1855,7 @@ fn oled_metric(ui: &mut Ui, label: &str, value: String, color: Color32, alert: O
 
 fn rail(
     ui: &mut Ui,
-    p: &NeuralMasterParams,
+    p: &NeuralTrackParams,
     t: &Telemetry,
     m: &Meters,
     setter: &ParamSetter<'_>,
@@ -1624,15 +1863,15 @@ fn rail(
     let tp_db = amp_db(load(&t.true_peak));
     let over = tp_db > p.ceiling_db.value() + 0.1;
 
-    panel(ui, "I/O METERING", Some(EMERALD), |ui| {
-        ui.set_width(RAIL_W - 20.0);
+    panel(ui, "I/O METERING", |ui| {
+        ui.set_width(RAIL_W - 2.0 * PAD);
         ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = 5.0;
+            ui.spacing_mut().item_spacing.x = GAP;
             level_meter(ui, "IN", m.level[0], m.hold[0]);
             level_meter(ui, "OUT", m.level[1], m.hold[1]);
             gr_meter(ui, m.gr);
         });
-        ui.add_space(5.0);
+        ui.add_space(4.0);
         ui.spacing_mut().item_spacing.y = 4.0;
         oled_metric(
             ui,
@@ -1690,7 +1929,7 @@ fn rail(
         oled_metric(
             ui,
             if over { "TRUE PEAK** · OVER" } else { "TRUE PEAK**" },
-            format!("{tp_db:.1} dBTP"),
+            if tp_db > -100.0 { format!("{tp_db:.1} dBTP") } else { "--".to_string() },
             if over { CRIMSON } else { TEXT },
             if over { Some(CRIMSON) } else { None },
         );
@@ -1703,11 +1942,11 @@ fn rail(
         );
     });
 
-    ui.add_space(4.0);
-    panel(ui, "DELIVERY", Some(VIOLET), |ui| {
-        ui.set_width(RAIL_W - 20.0);
+    ui.add_space(GAP - ui.spacing().item_spacing.y);
+    panel(ui, "DELIVERY", |ui| {
+        ui.set_width(RAIL_W - 2.0 * PAD);
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing = vec2(3.0, 3.0);
+            ui.spacing_mut().item_spacing.x = 4.0;
             for preset in &FACTORY_PRESETS {
                 let hint = format!(
                     "{:.0} LUFS · {:.1} dBTP ceiling · glue {:.0}% · width {:.2}x",
@@ -1716,7 +1955,7 @@ fn rail(
                     preset.glue * 100.0,
                     preset.width
                 );
-                if neon_button(ui, preset.name, false, VIOLET, 17.0)
+                if neon_button(ui, preset.name, true, SPECULAR, 52.0)
                     .on_hover_text(hint)
                     .clicked()
                 {
@@ -1783,7 +2022,7 @@ fn mix_check(ui: &mut Ui, t: &Telemetry) {
     let findings: Vec<_> = (0..MAX_FINDINGS)
         .filter_map(|k| finding_text(t.mix_codes[k].load(Ordering::Relaxed), load(&t.mix_values[k])))
         .collect();
-    ui.spacing_mut().item_spacing.y = 3.0;
+    ui.spacing_mut().item_spacing.y = 4.0;
     ui.horizontal(|ui| {
         if progress < 1.0 {
             ui.label(small(format!("LISTENING {:.0}%", progress * 100.0), DIM)).on_hover_text(
@@ -1796,7 +2035,7 @@ fn mix_check(ui: &mut Ui, t: &Telemetry) {
             ui.label(small("AVERAGED SINCE PLAY", DIM));
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if neon_button(ui, "RESET", true, AMBER, 15.0).clicked() {
+            if neon_button(ui, "RESET", true, SPECULAR, HIT).clicked() {
                 t.mix_reset.store(true, Ordering::Relaxed);
             }
         });
@@ -1805,7 +2044,7 @@ fn mix_check(ui: &mut Ui, t: &Telemetry) {
         ui.horizontal(|ui| {
             let (dot, _) = ui.allocate_exact_size(vec2(6.0, 10.0), Sense::hover());
             ui.painter().circle_filled(dot.center(), 2.5, color);
-            ui.label(RichText::new(head).monospace().size(10.0).color(color));
+            ui.label(small(head, color));
             ui.label(small(short, DIM));
         })
         .response
@@ -1813,17 +2052,138 @@ fn mix_check(ui: &mut Ui, t: &Telemetry) {
     }
 }
 
+/// The Neural Track Send slot table, opened on the GUI thread. A failed open is retried at most once a second.
+#[derive(Default)]
+struct TrackLink {
+    link: Option<Link>,
+    retry_at_ms: u64,
+}
+
+impl TrackLink {
+    fn readings(&mut self, now: u64) -> Vec<Reading> {
+        if self.link.is_none() && now >= self.retry_at_ms {
+            self.retry_at_ms = now + 1_000;
+            self.link = Link::open(DEFAULT_NAME).ok();
+        }
+        self.link.as_ref().map_or_else(Vec::new, |link| link.table().live(now).collect())
+    }
+}
+
+const MAX_TRACK_ROWS: usize = 6;
+const MAX_HINTS: usize = 4;
+/// Role indices in `ROLES`.
+const VOCAL: u32 = 1;
+const DRUMS: u32 = 2;
+const BASS: u32 = 3;
+/// Indices of the 2 kHz and 4 kHz bands in `CENTERS`.
+const MASK_BANDS: [usize; 2] = [6, 7];
+// shortcut: hand-picked thresholds, not fit to multitrack data; replace with stats from real sessions.
+const MASK_MARGIN_DB: f32 = 3.0;
+const MASK_CONTRIB_DB: f32 = 6.0;
+const VOCAL_UNDER_DB: f32 = 6.0;
+const BASS_OVER_DRUMS_DB: f32 = 3.0;
+/// Tracks at or below this are silent and make no hints; the loudness readout uses the same cut.
+const SILENT_LUFS: f32 = -60.0;
+
+fn role_name(role: u32) -> &'static str {
+    ROLES.get(role as usize).copied().unwrap_or("?")
+}
+
+/// Power sum of levels given in dB, in dB.
+fn sum_db(levels: impl Iterator<Item = f32>) -> f32 {
+    10.0 * levels.map(|db| 10f32.powf(db / 10.0)).sum::<f32>().log10()
+}
+
+/// A track's level over the masking bands. Band shares are of the total, so LUFS plus a band's dB
+/// is its level; an estimate, since LUFS is K-weighted and the band shares are not.
+fn mask_db(r: &Reading) -> f32 {
+    sum_db(MASK_BANDS.iter().map(|&k| r.lufs + r.bands[k]))
+}
+
+/// The loudest reading, or the loudest with `role`.
+fn loudest<'a>(tracks: &[&'a Reading], role: Option<u32>) -> Option<&'a Reading> {
+    tracks
+        .iter()
+        .copied()
+        .filter(|r| role.is_none() || Some(r.role) == role)
+        .max_by(|a, b| a.lufs.total_cmp(&b.lufs))
+}
+
+/// Mix hints for the live tracks: vocal masking, vocal balance, bass over drums.
+fn track_hints(tracks: &[Reading]) -> Vec<String> {
+    let live: Vec<&Reading> = tracks.iter().filter(|r| r.lufs > SILENT_LUFS).collect();
+    let mut hints = Vec::new();
+    if let Some(vocal) = loudest(&live, Some(VOCAL)) {
+        let others: Vec<&Reading> = live.iter().copied().filter(|r| r.slot != vocal.slot).collect();
+        let margin = mask_db(vocal) - sum_db(others.iter().map(|r| mask_db(r)));
+        if margin <= MASK_MARGIN_DB {
+            let loudest_mask = others.iter().map(|r| mask_db(r)).fold(f32::NEG_INFINITY, f32::max);
+            let mut roles: Vec<u32> = others
+                .iter()
+                .filter(|r| mask_db(r) >= loudest_mask - MASK_CONTRIB_DB)
+                .map(|r| r.role)
+                .collect();
+            roles.sort_unstable();
+            roles.dedup();
+            let names: Vec<&str> = roles.iter().map(|&r| role_name(r)).collect();
+            hints.push(format!("Vocal masked at 2-4 kHz by {} (margin {margin:+.1} dB)", names.join(", ")));
+        }
+        if let Some(loud) = loudest(&others, None) {
+            let gap = loud.lufs - vocal.lufs;
+            if gap > VOCAL_UNDER_DB {
+                hints.push(format!("Vocal {gap:.1} dB under {}", role_name(loud.role)));
+            }
+        }
+    }
+    if let (Some(bass), Some(drums)) = (loudest(&live, Some(BASS)), loudest(&live, Some(DRUMS))) {
+        let gap = bass.lufs - drums.lufs;
+        if gap > BASS_OVER_DRUMS_DB {
+            hints.push(format!("Bass {gap:.1} dB over Drums"));
+        }
+    }
+    hints.truncate(MAX_HINTS);
+    hints
+}
+
+fn track_panel(ui: &mut Ui, tracks: &[Reading]) {
+    if tracks.is_empty() {
+        ui.label(RichText::new("No Neural Track Send").size(LABEL).color(TEXT));
+        ui.label(small("Put Neural Track Send on tracks to compare", DIM));
+        return;
+    }
+    // Two tracks per row keeps the panel short enough for the bottom row.
+    let shown: Vec<&Reading> = tracks.iter().take(MAX_TRACK_ROWS).collect();
+    egui::Grid::new("track-levels").num_columns(4).spacing([6.0, 2.0]).show(ui, |ui| {
+        for pair in shown.chunks(2) {
+            for r in pair {
+                ui.label(small(role_name(r.role), TEXT));
+                let level = if r.lufs > SILENT_LUFS { format!("{:.1} LUFS", r.lufs) } else { "--".to_string() };
+                ui.label(RichText::new(level).monospace().size(LABEL).color(TEXT));
+            }
+            ui.end_row();
+        }
+    });
+    if tracks.len() > MAX_TRACK_ROWS {
+        ui.label(small(format!("+{} more", tracks.len() - MAX_TRACK_ROWS), DIM));
+    }
+    for hint in track_hints(tracks) {
+        // The margin is in the tooltip: it does not fit beside a list of roles.
+        let short = hint.split(" (margin").next().unwrap_or_default();
+        ui.add(egui::Label::new(small(short, AMBER)).truncate()).on_hover_text(hint);
+    }
+}
+
 /// Flux-style luminous goniometer & phase correlation display.
 fn vectorscope_display(ui: &mut Ui, scope: &Vectorscope) {
-    let (rect, _) = ui.allocate_exact_size(vec2(ANALYZER_H, ANALYZER_H), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(vec2(SCOPE_W, ANALYZER_H), Sense::hover());
     let painter = ui.painter_at(rect);
     vgrad_rect(&painter, rect, Color32::from_rgb(0x07, 0x0a, 0x10), WELL);
     painter.rect_stroke(rect, 3.0_f32, Stroke::new(1.0_f32, EDGE), egui::StrokeKind::Inside);
-    let font = FontId::monospace(8.5);
+    let font = FontId::monospace(CAPTION);
 
     let bar_h = 30.0;
-    let plot = Rect::from_min_max(rect.min, pos2(rect.right(), rect.bottom() - bar_h));
-    let radius = plot.width().min(plot.height()) * 0.5 - 15.0;
+    let plot = Rect::from_min_max(pos2(rect.left(), rect.top() + 24.0), pos2(rect.right(), rect.bottom() - bar_h));
+    let radius = plot.width().min(plot.height()) * 0.5 - 16.0;
     let c = plot.center();
     let at = |x: f32, y: f32| pos2(c.x + x * radius, c.y - y * radius);
 
@@ -1854,7 +2214,7 @@ fn vectorscope_display(ui: &mut Ui, scope: &Vectorscope) {
             Align2::CENTER_CENTER,
             label,
             font.clone(),
-            EMERALD.lerp_to_gamma(DIM, 0.55),
+            DIM,
         );
     }
 
@@ -1890,15 +2250,15 @@ fn vectorscope_display(ui: &mut Ui, scope: &Vectorscope) {
         pos2(rect.left() + 6.0, rect.top() + 4.0),
         Align2::LEFT_TOP,
         "GONIOMETER",
-        FontId::proportional(9.5),
-        DIM,
+        FontId::proportional(LABEL),
+        TEXT,
     );
     painter.text(
         pos2(rect.right() - 6.0, rect.top() + 4.0),
         Align2::RIGHT_TOP,
         format!("AGC {:+.0} dB", 20.0 * scope.gain.log10()),
         font.clone(),
-        CYAN.lerp_to_gamma(DIM, 0.4),
+        DIM,
     );
 
     let corr = scope.correlation.clamp(-1.0, 1.0);
@@ -1936,7 +2296,6 @@ fn vectorscope_display(ui: &mut Ui, scope: &Vectorscope) {
 fn flow_node(
     ui: &mut Ui,
     label: &str,
-    accent: Color32,
     global_bypass: bool,
     bypass_param: Option<&BoolParam>,
     setter: &ParamSetter<'_>,
@@ -1944,20 +2303,19 @@ fn flow_node(
     let mod_bypassed = bypass_param.is_some_and(|b| b.value());
     let active = !global_bypass && !mod_bypassed;
     let sense = if bypass_param.is_some() { Sense::click() } else { Sense::hover() };
-    let font = FontId::monospace(9.5);
-    let galley = ui.painter().layout_no_wrap(label.to_string(), font, TEXT);
-    let (rect, resp) = ui.allocate_exact_size(vec2(galley.size().x + 12.0, 18.0), sense);
+    let galley = ui.painter().layout_no_wrap(label.to_string(), FontId::monospace(LABEL), Color32::PLACEHOLDER);
+    let (id, rect) = ui.allocate_space(vec2((galley.size().x + 12.0).max(HIT), CONTROL_H));
+    let resp = ui.interact(hit_area(rect), id, sense);
+    focus_ring(ui, &resp, rect);
     let p = ui.painter();
-    let fill = if active {
-        accent.gamma_multiply(if resp.hovered() { 0.25 } else { 0.14 })
-    } else {
-        WELL
+    let hovered = resp.hovered() && bypass_param.is_some();
+    let fill = match (active, hovered) {
+        (true, false) => PANEL_TOP,
+        (true, true) => EDGE,
+        (false, false) => WELL,
+        (false, true) => PANEL,
     };
-    let border = if active {
-        accent.gamma_multiply(0.8)
-    } else {
-        EDGE
-    };
+    let border = if active || hovered { SPECULAR } else { EDGE };
     p.rect_filled(rect, 3.0_f32, fill);
     p.rect_stroke(rect, 3.0_f32, Stroke::new(1.0_f32, border), egui::StrokeKind::Inside);
     p.galley(
@@ -1965,6 +2323,11 @@ fn flow_node(
         galley,
         if active { TEXT } else { DIM },
     );
+    if !active {
+        // Struck through, so an inactive stage does not rely on colour alone.
+        let y = rect.center().y;
+        p.line_segment([pos2(rect.left() + 5.0, y), pos2(rect.right() - 5.0, y)], Stroke::new(1.0_f32, CRIMSON));
+    }
     if let (Some(param), true) = (bypass_param, resp.clicked()) {
         setter.begin_set_parameter(param);
         setter.set_parameter(param, !param.value());
@@ -1974,27 +2337,27 @@ fn flow_node(
 
 /// Compact AI telemetry badge with a tiny centered magnitude bar.
 fn ai_chip(ui: &mut Ui, width: f32, label: &str, value: String, norm: f32, active: bool) {
-    let (rect, _) = ui.allocate_exact_size(vec2(width.max(40.0), 26.0), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(vec2(width.max(40.0), 28.0), Sense::hover());
     let p = ui.painter();
     p.rect_filled(rect, 2.5_f32, WELL);
     p.rect_stroke(
         rect,
         2.5_f32,
-        Stroke::new(1.0_f32, if active { AMBER.gamma_multiply(0.35) } else { EDGE }),
+        Stroke::new(1.0_f32, EDGE),
         egui::StrokeKind::Inside,
     );
     p.text(
         pos2(rect.left() + 5.0, rect.top() + 3.0),
         Align2::LEFT_TOP,
         label,
-        FontId::proportional(8.5),
+        FontId::proportional(CAPTION),
         DIM,
     );
     p.text(
         pos2(rect.right() - 5.0, rect.top() + 3.0),
         Align2::RIGHT_TOP,
         value,
-        FontId::monospace(9.5),
+        FontId::monospace(LABEL),
         if active { AMBER } else { DIM },
     );
     let bar = Rect::from_min_max(
@@ -2014,7 +2377,7 @@ fn ai_chip(ui: &mut Ui, width: f32, label: &str, value: String, norm: f32, activ
 #[allow(clippy::too_many_arguments)]
 fn draw(
     ui: &mut Ui,
-    p: &NeuralMasterParams,
+    p: &NeuralTrackParams,
     t: &Telemetry,
     reference: &ReferenceTarget,
     setter: &ParamSetter<'_>,
@@ -2022,6 +2385,7 @@ fn draw(
     spec_in: &Spectrum,
     scope: &Vectorscope,
     meters: &Meters,
+    tracks: &[Reading],
 ) {
     handle_reference_drop(ui, p, reference, setter);
     let global_byp = p.bypass.value();
@@ -2042,30 +2406,30 @@ fn draw(
         .unwrap_or_default();
 
     ui.horizontal(|ui| {
-        let (badge, _) = ui.allocate_exact_size(vec2(10.0, 20.0), Sense::hover());
+        let (badge, _) = ui.allocate_exact_size(vec2(12.0, CONTROL_H), Sense::hover());
         let bp = ui.painter();
         let bc = if global_byp { CRIMSON } else { CYAN };
         bp.circle_filled(badge.center(), 6.0, bc.gamma_multiply(0.28));
         bp.circle_filled(badge.center(), 3.2, bc);
 
-        ui.label(RichText::new("NEURAL MASTER").size(16.0).strong().color(TEXT));
+        ui.label(RichText::new("NEURAL TRACK").size(BRAND).color(TEXT));
         ui.add_space(4.0);
-        ui.spacing_mut().item_spacing.x = 3.0;
-        flow_node(ui, "EQ", CYAN, global_byp, Some(&p.bypass_eq), setter);
+        ui.spacing_mut().item_spacing.x = 4.0;
+        flow_node(ui, "EQ", global_byp, Some(&p.bypass_eq), setter);
         ui.label(small("›", DIM));
-        flow_node(ui, "DYN", VIOLET, global_byp, Some(&p.bypass_dyn), setter);
+        flow_node(ui, "DYN", global_byp, Some(&p.bypass_dyn), setter);
         ui.label(small("›", DIM));
-        flow_node(ui, "IMG", EMERALD, global_byp, Some(&p.bypass_img), setter);
+        flow_node(ui, "IMG", global_byp, Some(&p.bypass_img), setter);
         ui.label(small("›", DIM));
-        flow_node(ui, "MAX", AMBER, global_byp, Some(&p.bypass_max), setter);
+        flow_node(ui, "MAX", global_byp, Some(&p.bypass_max), setter);
         ui.label(small("›", DIM));
-        flow_node(ui, "TP LIM", MAGENTA, global_byp, None, setter);
+        flow_node(ui, "TP LIM", global_byp, None, setter);
 
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 5.0;
+            ui.spacing_mut().item_spacing.x = GAP;
             param_pill(ui, "BYPASS", &p.bypass, CRIMSON, setter);
             param_pill(ui, "ASSISTANT", &p.ai_assist, AMBER, setter);
-            param_pill(ui, "REF", &p.ref_match, MAGENTA, setter);
+            param_pill(ui, "REF", &p.ref_match, AMBER, setter);
             param_pill(ui, "GAIN MATCH", &p.gain_match, CYAN, setter);
             let live: [f32; N_BANDS] = std::array::from_fn(|k| load(&t.tone[k]));
             // The analyzer reports silence as its -40 dB floor; no audio means no line to draw.
@@ -2076,11 +2440,11 @@ fn draw(
                 } else {
                     ref_name.clone()
                 };
-                tone_sparkline(ui, &bands, live.as_ref(), MAGENTA).on_hover_text(format!(
+                tone_sparkline(ui, &bands, live.as_ref(), AMBER).on_hover_text(format!(
                     "Target curve from {source}:\n{}\n\nThe bright line is the input right now.",
                     band_summary(&bands)
                 ));
-                if ui.small_button("×").on_hover_text("Clear reference").clicked() {
+                if neon_button(ui, "×", true, SPECULAR, HIT).on_hover_text("Clear reference").clicked() {
                     reference.clear();
                     if let Ok(mut saved) = p.reference.lock() {
                         saved.clear();
@@ -2089,7 +2453,7 @@ fn draw(
                         .data_mut(|d| d.remove::<String>(egui::Id::unique(REF_STATUS_ID)));
                 }
             } else if ref_status.is_empty() && p.ref_match.value() {
-                tone_sparkline(ui, &DEFAULT_TARGET_DB, live.as_ref(), MAGENTA).on_hover_text(
+                tone_sparkline(ui, &DEFAULT_TARGET_DB, live.as_ref(), AMBER).on_hover_text(
                     format!(
                         "Built-in master curve (the median of 143 SonicMaster masters):\n{}\n\n\
                          Drop a mastered WAV to replace it. The bright line is the input now.",
@@ -2105,50 +2469,49 @@ fn draw(
             } else {
                 ui.label(small("REF ERR", CRIMSON)).on_hover_text(ref_status);
             }
-            ui.label(small("MLP 11-24-24-4", DIM));
         });
     });
-    ui.add_space(8.0);
+    ui.add_space(4.0);
 
     ui.horizontal_top(|ui| {
         let main_w = (ui.available_width() - RAIL_W - ui.spacing().item_spacing.x).max(240.0);
         ui.vertical(|ui| {
             ui.set_width(main_w);
             ui.horizontal_top(|ui| {
-                let eq_w = (ui.available_width() - ANALYZER_H - ui.spacing().item_spacing.x).max(120.0);
+                let eq_w = (ui.available_width() - SCOPE_W - ui.spacing().item_spacing.x).max(120.0);
                 ui.vertical(|ui| {
                     ui.set_width(eq_w);
                     eq_display(ui, p, t, setter, spec, spec_in);
                 });
                 vectorscope_display(ui, scope);
             });
-            ui.add_space(6.0);
+            ui.add_space(4.0);
 
-            panel(ui, "MASTER ASSISTANT · 200 ms INFERENCE", Some(if ai_on { AMBER } else { DIM }), |ui| {
+            panel(ui, if ai_on { "MASTER ASSISTANT" } else { "MASTER ASSISTANT · OFF" }, |ui| {
                 ui.horizontal(|ui| {
+                    ui.set_min_height(CONTROL_H);
                     ui.label(small("STRENGTH", DIM));
-                    neon_slider(ui, "ai-strength", &p.ai_strength, CYAN, 94.0, setter);
+                    neon_slider(ui, "ai-strength", &p.ai_strength, CYAN, 120.0, setter);
                     ui.add_space(8.0);
                     ui.label(small("TARGET", DIM));
-                    neon_slider(ui, "target-lufs", &p.target_lufs, AMBER, 94.0, setter);
+                    neon_slider(ui, "target-lufs", &p.target_lufs, AMBER, 120.0, setter);
                     ui.add_space(8.0);
-                    if neon_button(ui, "APPLY AI", ai_on, CYAN, 19.0).clicked() {
+                    if neon_button(ui, "APPLY AI", ai_on, CYAN, 72.0).clicked() {
                         apply_ai(p, t, setter);
                     }
-                    ui.add_space(6.0);
-                    param_pill(ui, "HOLD", &p.ai_hold, EMERALD, setter);
+                    param_pill(ui, "HOLD", &p.ai_hold, AMBER, setter);
                     let progress = load(&t.learn_progress);
                     let (status, status_col) = if progress < 0.0 {
                         ("FOLLOWING".to_string(), DIM)
                     } else if progress < 1.0 {
-                        (format!("LEARN {:.0}%", progress * 100.0), EMERALD)
+                        (format!("LEARN {:.0}%", progress * 100.0), AMBER)
                     } else {
-                        ("HELD".to_string(), EMERALD)
+                        ("HELD".to_string(), AMBER)
                     };
-                    ui.label(RichText::new(status).monospace().size(10.0).color(status_col))
+                    ui.label(RichText::new(status).monospace().size(LABEL).color(status_col))
                         .on_hover_text("HOLD learns from 10 s of the loudest non-silent passage, sets the suggestion once and keeps it. A section 6 dB louder for 600 ms restarts the window. Off: follows the music every 200 ms.");
                 });
-                ui.add_space(3.0);
+                ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
                     let chip_w = (ui.available_width() - 6.0 * 4.0) / 7.0;
@@ -2170,134 +2533,134 @@ fn draw(
                     ai_chip(ui, chip_w, "OUT", db_string(aout), aout / 12.0, ai_on);
                 });
             });
-            ui.add_space(6.0);
+            ui.add_space(4.0);
 
             let ai_opt = |v: f32| ai_on.then_some(v);
-            ui.columns(4, |cols| {
-                module(
-                    &mut cols[0],
+            // Widths follow the knob count, so every value has the same room.
+            let slot = (ui.available_width() - 3.0 * ui.spacing().item_spacing.x - 8.0 * PAD - 116.0) / 10.0;
+            let widths = [4.0 * slot, 3.0 * slot, 116.0, 3.0 * slot].map(|w| w + 2.0 * PAD);
+            ui.horizontal_top(|ui| {
+                let mut cell = |w: f32, add: &mut dyn FnMut(&mut Ui)| {
+                    ui.vertical(|ui| {
+                        ui.set_width(w);
+                        add(ui);
+                    });
+                };
+                cell(widths[0], &mut |ui| module(
+                    ui,
                     "EQUALIZER",
-                    "Three bands split at 200 Hz and 4 kHz; drag curve nodes or turn knobs. DYN cuts 2, 4 and 8 kHz briefly when a moment is harsher than real masters get.",
-                    CYAN,
+                    "Low shelf, mid bell and high shelf. Drag a curve node up/down for gain and sideways for frequency; scroll the mid node for Q. DYN cuts 2, 4 and 8 kHz briefly when a moment is harsher than real masters get.",
                     &p.bypass_eq,
+                    global_byp,
                     setter,
-                    |ui| {
-                        ui.set_min_height(MODULE_H);
-                        let byp = p.bypass_eq.value();
-                        ui.add_space(8.0);
-                        ui.columns(4, |kcols| {
-                            kcols[0].vertical_centered(|ui| {
-                                rotary_knob(ui, "k-low", "LOW", &p.low_db, None, CYAN, true, 0.0, 36.0, byp, setter);
-                            });
-                            kcols[1].vertical_centered(|ui| {
-                                rotary_knob(ui, "k-mid", "MID", &p.mid_db, None, CYAN, true, 0.0, 36.0, byp, setter);
-                            });
-                            kcols[2].vertical_centered(|ui| {
-                                rotary_knob(ui, "k-high", "HIGH", &p.high_db, None, CYAN, true, 0.0, 36.0, byp, setter);
-                            });
-                            kcols[3].vertical_centered(|ui| {
-                                rotary_knob(ui, "k-dyn", "DYN", &p.dyn_tone, None, CYAN, false, 0.0, 36.0, byp, setter);
-                            });
+                    |ui, byp| {
+                        ui.add_space(GAP);
+                        knob_row::<4>(ui, |ui, i| {
+                            let (id, label, param, bipolar) = [
+                                ("k-low", "LOW", &p.low_db, true),
+                                ("k-mid", "MID", &p.mid_db, true),
+                                ("k-high", "HIGH", &p.high_db, true),
+                                ("k-dyn", "DYN", &p.dyn_tone, false),
+                            ][i];
+                            rotary_knob(ui, id, label, param, None, CYAN, bipolar, 0.0, 48.0, byp, setter);
                         });
                     },
-                );
-                module(
-                    &mut cols[1],
+                ));
+                cell(widths[1], &mut |ui| module(
+                    ui,
                     "DYNAMICS",
                     "Input drive, a three-band compressor (split at 150 Hz and 3 kHz) and the RMS glue compressor.",
-                    VIOLET,
                     &p.bypass_dyn,
+                    global_byp,
                     setter,
-                    |ui| {
-                        ui.set_min_height(MODULE_H);
-                        let byp = p.bypass_dyn.value();
-                        ui.add_space(6.0);
-                        ui.columns(3, |kcols| {
-                            kcols[0].vertical_centered(|ui| {
-                                rotary_knob(ui, "k-in", "INPUT", &p.input_db, ai_opt(load(&t.ai_input)), VIOLET, true, 0.0, 44.0, byp, setter);
-                            });
-                            kcols[1].vertical_centered(|ui| {
-                                rotary_knob(ui, "k-mb", "MULTI", &p.mb_amount, None, VIOLET, false, 0.0, 44.0, byp, setter);
-                            });
-                            kcols[2].vertical_centered(|ui| {
-                                rotary_knob(ui, "k-glue", "GLUE", &p.glue, ai_opt(load(&t.ai_glue)), VIOLET, false, 0.0, 44.0, byp, setter);
-                            });
+                    |ui, byp| {
+                        ui.add_space(GAP);
+                        knob_row::<3>(ui, |ui, i| {
+                            let (id, label, param, ai, bipolar) = [
+                                ("k-in", "INPUT", &p.input_db, ai_opt(load(&t.ai_input)), true),
+                                ("k-mb", "MULTI", &p.mb_amount, None, false),
+                                ("k-glue", "GLUE", &p.glue, ai_opt(load(&t.ai_glue)), false),
+                            ][i];
+                            rotary_knob(ui, id, label, param, ai, CYAN, bipolar, 0.0, 48.0, byp, setter);
                         });
                     },
-                );
-                module(
-                    &mut cols[2],
+                ));
+                cell(widths[2], &mut |ui| module(
+                    ui,
                     "IMAGER",
                     "Stereo width: 0 is mono, 1 leaves the image alone, 2 doubles side energy.",
-                    EMERALD,
                     &p.bypass_img,
+                    global_byp,
                     setter,
-                    |ui| {
-                        ui.set_min_height(MODULE_H);
-                        let byp = p.bypass_img.value();
+                    |ui, byp| {
+                        ui.add_space(GAP);
                         ui.vertical_centered(|ui| {
-                            rotary_knob(ui, "k-width", "WIDTH", &p.width, ai_opt(load(&t.ai_width)), EMERALD, true, 1.0, 56.0, byp, setter);
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            rotary_knob(ui, "k-width", "WIDTH", &p.width, ai_opt(load(&t.ai_width)), CYAN, true, 1.0, 48.0, byp, setter);
                             let corr = scope.correlation;
                             let (badge, bcol) = if corr < 0.0 {
                                 ("PHASE RISK", CRIMSON)
                             } else if p.width.value() > 1.25 {
-                                ("WIDE FIELD", EMERALD)
+                                ("WIDE FIELD", DIM)
                             } else if p.width.value() < 0.5 {
                                 ("NARROW / MONO", YELLOW)
                             } else {
-                                ("BALANCED", EMERALD)
+                                ("BALANCED", DIM)
                             };
-                            ui.label(RichText::new(badge).monospace().size(9.0).color(if byp { DIM } else { bcol }));
+                            ui.label(small(badge, if byp { DIM } else { bcol }));
                         });
                     },
-                );
-                module(
-                    &mut cols[3],
+                ));
+                cell(widths[3], &mut |ui| module(
+                    ui,
                     "MAXIMIZER",
                     "Output gain, a soft clipper that shaves peaks before the limiter, and the true-peak lookahead limiter's ceiling.",
-                    AMBER,
                     &p.bypass_max,
+                    global_byp,
                     setter,
-                    |ui| {
-                        ui.set_min_height(MODULE_H);
-                        let byp = p.bypass_max.value();
-                        ui.add_space(6.0);
-                        ui.columns(3, |kcols| {
-                            kcols[0].vertical_centered(|ui| {
-                                rotary_knob(ui, "k-ceil", "CEILING", &p.ceiling_db, None, AMBER, false, 0.0, 44.0, byp, setter);
-                            });
-                            kcols[1].vertical_centered(|ui| {
-                                rotary_knob(ui, "k-clip", "CLIP", &p.clip, ai_opt(load(&t.ai_clip)), AMBER, false, 0.0, 44.0, byp, setter);
-                            });
-                            kcols[2].vertical_centered(|ui| {
-                                rotary_knob(ui, "k-out", "OUTPUT", &p.output_db, ai_opt(load(&t.ai_output)), AMBER, true, 0.0, 44.0, byp, setter);
-                            });
+                    |ui, byp| {
+                        ui.add_space(GAP);
+                        knob_row::<3>(ui, |ui, i| {
+                            let (id, label, param, ai, bipolar) = [
+                                ("k-ceil", "CEILING", &p.ceiling_db, None, false),
+                                ("k-clip", "CLIP", &p.clip, ai_opt(load(&t.ai_clip)), false),
+                                ("k-out", "OUTPUT", &p.output_db, ai_opt(load(&t.ai_output)), true),
+                            ][i];
+                            rotary_knob(ui, id, label, param, ai, CYAN, bipolar, 0.0, 48.0, byp, setter);
                         });
                     },
-                );
+                ));
             });
-            ui.add_space(6.0);
+            ui.add_space(4.0);
 
-            ui.columns(2, |cols| {
-                panel(&mut cols[0], "SHORT-TERM LOUDNESS · 30 s HISTORY†", Some(CYAN), |ui| {
-                    history_graph(ui, p, t)
+            ui.columns(3, |cols| {
+                panel(&mut cols[0], "SHORT-TERM LOUDNESS · 30 s†", |ui| {
+                    fixed_height(ui, BOTTOM_H, |ui| history_graph(ui, p, t))
                 });
-                panel(&mut cols[1], "MIX CHECK", Some(AMBER), |ui| mix_check(ui, t));
+                panel(&mut cols[1], "MIX CHECK", |ui| {
+                    fixed_height(ui, BOTTOM_H, |ui| mix_check(ui, t))
+                });
+                panel(&mut cols[2], "TRACKS", |ui| {
+                    fixed_height(ui, BOTTOM_H, |ui| track_panel(ui, tracks))
+                });
             });
         });
         ui.vertical(|ui| rail(ui, p, t, meters, setter));
     });
 
-    ui.add_space(3.0);
     ui.label(small(
         "* BS.1770-style K-weighted gated loudness (not certified R128).  ** 4x Lanczos true-peak estimate; 2.5 ms latency reported to host.",
         DIM,
     ));
     ui.label(small(
-        "† ~3 s ungated K-weighted average. Gain match attenuates the louder path without boosting. Weights distilled from a synthetic teacher.",
+        "† ~3 s ungated K-weighted average. Gain match attenuates the louder path without boosting. MLP 11-24-24-4, weights distilled from a synthetic teacher.",
         DIM,
     ));
 }
+
+#[cfg(test)]
+#[path = "editor_snapshot.rs"]
+mod snapshot;
 
 #[cfg(test)]
 mod tests {
@@ -2305,8 +2668,8 @@ mod tests {
 
     /// Records the host calls the editor makes: `(kind, param, normalized value)`.
     #[derive(Default)]
-    struct StubGui {
-        log: std::sync::Mutex<Vec<(&'static str, ParamPtr, f32)>>,
+    pub(super) struct StubGui {
+        pub(super) log: std::sync::Mutex<Vec<(&'static str, ParamPtr, f32)>>,
     }
     impl nice_plug::context::gui::GuiContextInner for StubGui {
         fn plugin_api(&self) -> PluginApi {
@@ -2342,7 +2705,41 @@ mod tests {
         assert_eq!(zoom_for_pointer(5000.0, 1.0), ZOOM_RANGE.1);
     }
 
-    fn demo_telemetry() -> Telemetry {
+    #[test]
+    fn a_host_resize_becomes_the_new_zoom() {
+        let ctx = egui::Context::default();
+        style(&ctx);
+        let p = NeuralTrackParams::default();
+        let mut pending = false;
+        let (mut fits, mut commands) = (Vec::new(), Vec::new());
+        // The plugin size, then a window the host widened, then the same window for the catch-up
+        // frame, and finally the window as the plugin asked for it.
+        for width in [SIZE.0 as f32, 1300.0, 1300.0, SIZE.0 as f32] {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(width, SIZE.1 as f32))),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| fits.push(window_fits_zoom(ui, &p, &mut pending)));
+            commands.push(
+                out.viewport_output
+                    .get(&egui::ViewportId::ROOT)
+                    .map_or(0, |v| {
+                        v.commands
+                            .iter()
+                            .filter(|c| matches!(c, egui::ViewportCommand::InnerSize(_)))
+                            .count()
+                    }),
+            );
+            out.textures_delta.clear();
+        }
+        assert_eq!(fits, [true, false, false, true]);
+        // The resize frame asks for nothing (the zoom change does that), the catch-up frame asks
+        // for the plugin size back.
+        assert_eq!(commands, [0, 0, 1, 0]);
+        assert!((ctx.zoom_factor() - 1300.0 / SIZE.0 as f32).abs() < 0.01);
+    }
+
+    pub(super) fn demo_telemetry() -> Telemetry {
         let t = Telemetry::default();
         let (mut rows, mut seed) = ([0.0f32; 8], 12_345u32);
         for i in 0..4096usize {
@@ -2401,7 +2798,14 @@ mod tests {
         t
     }
 
-    fn content_rect(p: &NeuralMasterParams, t: &Telemetry, spec: &Spectrum, spec_in: &Spectrum, scope: &Vectorscope) -> Rect {
+    fn content_rect(
+        p: &NeuralTrackParams,
+        t: &Telemetry,
+        spec: &Spectrum,
+        spec_in: &Spectrum,
+        scope: &Vectorscope,
+        tracks: &[Reading],
+    ) -> Rect {
         let (w, h) = SIZE;
         let ctx = egui::Context::default();
         style(&ctx);
@@ -2417,36 +2821,114 @@ mod tests {
                 )),
                 ..Default::default()
             };
-            let mut out = ctx.run_ui(input, |ui| content = frame(ui, p, t, &ReferenceTarget::default(), &setter, spec, spec_in, scope, &Meters::new()));
+            let mut out = ctx.run_ui(input, |ui| content = frame(ui, p, t, &ReferenceTarget::default(), &setter, spec, spec_in, scope, &Meters::new(), tracks));
             out.textures_delta.clear();
         }
         content
     }
 
-    #[test]
-    fn eq_curve_matches_band_gains() {
-        for f in [20.0, 200.0, 1000.0, 4000.0, 20_000.0] {
-            assert!(eq_db(f, 0.0, 0.0, 0.0, 48_000.0).abs() < 1e-3, "unity at {f}");
-        }
-        assert!((eq_db(1.0, 6.0, 0.0, -3.0, 48_000.0) - 6.0).abs() < 0.05);
-        assert!((eq_db(1.0e6, 6.0, 0.0, -3.0, 48_000.0) + 3.0).abs() < 0.05);
-    }
 
     #[test]
     fn layout_fits_the_window() {
-        let p = NeuralMasterParams::default();
+        let p = NeuralTrackParams::default();
         let (w, h) = SIZE;
-        let content = content_rect(&p, &demo_telemetry(), &Spectrum::new(), &Spectrum::new(), &Vectorscope::new());
+        let content = content_rect(&p, &demo_telemetry(), &Spectrum::new(), &Spectrum::new(), &Vectorscope::new(), &demo_tracks());
         assert!(
-            content.right() <= w as f32 - 12.0 + 0.5 && content.bottom() <= h as f32 - 12.0 + 0.5,
+            content.right() <= w as f32 - 14.0 + 0.5 && content.bottom() <= h as f32 - 14.0 + 0.5,
             "content {content:?} overflows {w}x{h}"
         );
+    }
+
+    /// A band shape with the same level in every band (sums to one in linear terms).
+    const FLAT_BANDS: [f32; N_BANDS] = [-10.0; N_BANDS];
+    /// Energy in the low bands and almost none at 2-4 kHz.
+    const LOW_BANDS: [f32; N_BANDS] = [-4.0, -5.0, -7.0, -9.0, -12.0, -14.0, -40.0, -40.0, -40.0, -40.0];
+
+    fn track(slot: usize, role: u32, lufs: f32, bands: [f32; N_BANDS]) -> Reading {
+        Reading { slot, role, lufs, bands, age_ms: 0 }
+    }
+
+    /// Seven live tracks; the rail shows six and "+1 more", and every hint fires.
+    pub(super) fn demo_tracks() -> Vec<Reading> {
+        vec![
+            track(0, VOCAL, -16.0, FLAT_BANDS),
+            track(1, DRUMS, -14.0, FLAT_BANDS),
+            track(2, BASS, -8.0, FLAT_BANDS),
+            track(3, 4, -12.0, FLAT_BANDS),
+            track(4, 0, -20.0, FLAT_BANDS),
+            track(5, 0, -20.0, FLAT_BANDS),
+            track(6, 0, -30.0, FLAT_BANDS),
+        ]
+    }
+
+    #[test]
+    fn demo_tracks_fire_all_three_rules() {
+        assert_eq!(track_hints(&demo_tracks()).len(), 3);
+    }
+
+    #[test]
+    fn masking_fires_when_two_quieter_tracks_add_up_to_the_vocal() {
+        // Each other sits 4 dB under the vocal at 2-4 kHz, but together they land within 1 dB.
+        let tracks = [
+            track(0, VOCAL, -14.0, FLAT_BANDS),
+            track(1, DRUMS, -18.0, FLAT_BANDS),
+            track(2, 4, -18.0, FLAT_BANDS),
+        ];
+        assert_eq!(track_hints(&tracks), vec!["Vocal masked at 2-4 kHz by Drums, Music (margin +1.0 dB)"]);
+    }
+
+    #[test]
+    fn masking_ignores_a_louder_track_that_is_quiet_at_2_to_4_khz() {
+        let tracks = [track(0, VOCAL, -14.0, FLAT_BANDS), track(1, 4, -10.0, LOW_BANDS)];
+        assert!(track_hints(&tracks).is_empty());
+    }
+
+    #[test]
+    fn vocal_under_fires_past_six_db_below_the_loudest_other() {
+        let tracks = [track(0, VOCAL, -20.0, FLAT_BANDS), track(1, 4, -12.0, LOW_BANDS)];
+        assert_eq!(track_hints(&tracks), vec!["Vocal 8.0 dB under Music"]);
+    }
+
+    #[test]
+    fn vocal_within_six_db_of_the_loudest_other_is_left_alone() {
+        let tracks = [track(0, VOCAL, -15.0, FLAT_BANDS), track(1, 4, -10.0, LOW_BANDS)];
+        assert!(track_hints(&tracks).is_empty());
+    }
+
+    #[test]
+    fn bass_over_drums_fires_past_three_db() {
+        let tracks = [track(0, DRUMS, -14.0, FLAT_BANDS), track(1, BASS, -10.0, FLAT_BANDS)];
+        assert_eq!(track_hints(&tracks), vec!["Bass 4.0 dB over Drums"]);
+    }
+
+    #[test]
+    fn bass_within_three_db_of_drums_is_left_alone() {
+        let tracks = [track(0, DRUMS, -14.0, FLAT_BANDS), track(1, BASS, -12.0, FLAT_BANDS)];
+        assert!(track_hints(&tracks).is_empty());
+    }
+
+    #[test]
+    fn silent_tracks_make_no_hints() {
+        // A stopped Neural Track Send still publishes; its floor must not read as a balance gap.
+        let tracks = [
+            track(0, VOCAL, -121.0, FLAT_BANDS),
+            track(1, DRUMS, -121.0, FLAT_BANDS),
+            track(2, BASS, -10.0, FLAT_BANDS),
+            track(3, 4, -10.0, FLAT_BANDS),
+        ];
+        assert!(track_hints(&tracks).is_empty());
+    }
+
+    #[test]
+    fn masking_bands_are_2_and_4_khz_and_unknown_roles_read_as_question_mark() {
+        assert_eq!([CENTERS[MASK_BANDS[0]], CENTERS[MASK_BANDS[1]]], [2_000.0, 4_000.0]);
+        assert_eq!((role_name(VOCAL), role_name(9)), ("Vocal", "?"));
     }
 
     #[test]
     fn dragging_an_eq_node_sets_one_gesture_on_that_band() {
         let (p, t, spec, scope) = (
-            NeuralMasterParams::default(),
+            NeuralTrackParams::default(),
             demo_telemetry(),
             Spectrum::new(),
             Vectorscope::new(),
@@ -2465,7 +2947,7 @@ mod tests {
                 ..Default::default()
             };
             let mut out = ctx.run_ui(input, |ui| {
-                frame(ui, &p, &t, &ReferenceTarget::default(), &setter, &spec, &Spectrum::new(), &scope, &Meters::new());
+                frame(ui, &p, &t, &ReferenceTarget::default(), &setter, &spec, &Spectrum::new(), &scope, &Meters::new(), &[]);
             });
             out.textures_delta.clear();
         };
@@ -2482,32 +2964,52 @@ mod tests {
             pressed,
             modifiers: Default::default(),
         };
-        let up = |px: f32| pos2(node.x, node.y - px);
+        // Up and to the right: more gain and a higher corner.
+        let to = |dx: f32, dy: f32| pos2(node.x + dx, node.y - dy);
         step(vec![egui::Event::PointerMoved(node), button(node, true)]);
-        step(vec![egui::Event::PointerMoved(up(20.0))]);
-        step(vec![egui::Event::PointerMoved(up(40.0))]);
-        step(vec![button(up(40.0), false)]);
+        step(vec![egui::Event::PointerMoved(to(15.0, 20.0))]);
+        step(vec![egui::Event::PointerMoved(to(30.0, 40.0))]);
+        step(vec![button(to(30.0, 40.0), false)]);
 
+        {
+            let log = gui_inner.log.lock().unwrap();
+            let (low, low_freq) = (p.low_db.as_ptr(), p.low_freq.as_ptr());
+            for param in [low, low_freq] {
+                let kinds: Vec<_> = log.iter().filter(|c| c.1 == param).map(|c| c.0).collect();
+                assert_eq!(kinds.first(), Some(&"begin"), "{kinds:?}");
+                assert_eq!(kinds.last(), Some(&"end"), "{kinds:?}");
+                assert_eq!(kinds.iter().filter(|k| **k == "begin").count(), 1);
+            }
+            assert!(
+                log.iter().all(|c| c.1 == low || c.1 == low_freq),
+                "only the low band may change"
+            );
+            let last = |param| log.iter().rev().find(|c| c.0 == "set" && c.1 == param).unwrap().2;
+            let gain = last(low);
+            assert!((gain - (40.0 / (ANALYZER_H * 0.5) * 15.0 + 12.0) / 24.0).abs() < 0.01, "{gain}");
+            assert!(last(low_freq) > p.low_freq.default_normalized_value() + 0.01, "{}", last(low_freq));
+        }
+
+        // Scrolling over the mid node changes only its Q.
+        gui_inner.log.lock().unwrap().clear();
+        let mid = ctx.read_response(egui::Id::unique(("eq-node", 1))).unwrap().rect.center();
+        step(vec![egui::Event::PointerMoved(mid)]);
+        step(vec![egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0.0, 140.0),
+            modifiers: Default::default(),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+        }]);
         let log = gui_inner.log.lock().unwrap();
-        let low = p.low_db.as_ptr();
-        let kinds: Vec<_> = log.iter().filter(|c| c.1 == low).map(|c| c.0).collect();
-        assert_eq!(kinds.first(), Some(&"begin"), "{kinds:?}");
-        assert_eq!(kinds.last(), Some(&"end"), "{kinds:?}");
-        assert_eq!(kinds.iter().filter(|k| **k == "begin").count(), 1);
-        assert!(
-            log.iter().all(|c| c.1 == low),
-            "only the low band may change"
-        );
-        let last = log.iter().rev().find(|c| c.0 == "set").unwrap().2;
-        assert!(
-            (last - (40.0 / (ANALYZER_H * 0.5) * 15.0 + 12.0) / 24.0).abs() < 0.01,
-            "{last}"
-        );
+        assert!(log.iter().all(|c| c.1 == p.mid_q.as_ptr()), "only Q may change");
+        let set = log.iter().find(|c| c.0 == "set").expect("scroll sets Q").2;
+        assert!((p.mid_q.preview_plain(set) - 2.0 * neural_track_dsp::chain::EQ_MID_Q).abs() < 0.02, "{}", p.mid_q.preview_plain(set));
     }
 
     #[test]
     fn dragging_a_rotary_knob_sets_one_gesture() {
-        let p = NeuralMasterParams::default();
+        let p = NeuralTrackParams::default();
         let ctx = egui::Context::default();
         style(&ctx);
         let gui_inner = Arc::new(StubGui::default());
@@ -2523,7 +3025,7 @@ mod tests {
             let mut knob_rect = Rect::NOTHING;
             let mut out = ctx.run_ui(input, |ui| {
                 egui::CentralPanel::default().show(ui, |ui| {
-                    knob_rect = rotary_knob(ui, "test-glue", "GLUE", &p.glue, None, VIOLET, false, 0.0, 52.0, false, &setter);
+                    knob_rect = rotary_knob(ui, "test-glue", "GLUE", &p.glue, None, CYAN, false, 0.0, 52.0, false, &setter);
                 });
             });
             out.textures_delta.clear();
@@ -2541,19 +3043,47 @@ mod tests {
         step_knob(vec![egui::Event::PointerMoved(pos2(c.x, c.y - 35.0))]);
         step_knob(vec![btn(pos2(c.x, c.y - 35.0), false)]);
 
+        {
+            let log = gui_inner.log.lock().unwrap();
+            let glue = p.glue.as_ptr();
+            let kinds: Vec<_> = log.iter().filter(|c| c.1 == glue).map(|c| c.0).collect();
+            assert_eq!(kinds.first(), Some(&"begin"), "{kinds:?}");
+            assert_eq!(kinds.last(), Some(&"end"), "{kinds:?}");
+            assert_eq!(kinds.iter().filter(|k| **k == "begin").count(), 1);
+            let last = log.iter().rev().find(|c| c.0 == "set").unwrap().2;
+            assert!((last - 35.0 / 140.0).abs() < 0.02, "{last}");
+        }
+
+        // A sideways drag moves it as far as a vertical one.
+        gui_inner.log.lock().unwrap().clear();
+        step_knob(vec![egui::Event::PointerMoved(c), btn(c, true)]);
+        step_knob(vec![egui::Event::PointerMoved(pos2(c.x + 35.0, c.y))]);
+        step_knob(vec![btn(pos2(c.x + 35.0, c.y), false)]);
+        {
+            let log = gui_inner.log.lock().unwrap();
+            let last = log.iter().rev().find(|c| c.0 == "set").expect("sideways drag sets").2;
+            assert!((last - 35.0 / 140.0).abs() < 0.02, "{last}");
+        }
+
+        // A scroll over the knob is one small gesture.
+        gui_inner.log.lock().unwrap().clear();
+        step_knob(vec![egui::Event::PointerMoved(c)]);
+        step_knob(vec![egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0.0, 28.0),
+            modifiers: Default::default(),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+        }]);
         let log = gui_inner.log.lock().unwrap();
-        let glue = p.glue.as_ptr();
-        let kinds: Vec<_> = log.iter().filter(|c| c.1 == glue).map(|c| c.0).collect();
-        assert_eq!(kinds.first(), Some(&"begin"), "{kinds:?}");
-        assert_eq!(kinds.last(), Some(&"end"), "{kinds:?}");
-        assert_eq!(kinds.iter().filter(|k| **k == "begin").count(), 1);
-        let last = log.iter().rev().find(|c| c.0 == "set").unwrap().2;
-        assert!((last - 35.0 / 140.0).abs() < 0.02, "{last}");
+        let kinds: Vec<_> = log.iter().map(|c| c.0).collect();
+        assert_eq!(kinds, ["begin", "set", "end"], "{kinds:?}");
+        assert!(log[1].2 > 0.0 && log[1].2 < 0.1, "{}", log[1].2);
     }
 
     #[test]
     fn double_clicking_rotary_knob_resets_and_dragging_slider_sets_one_gesture() {
-        let p = NeuralMasterParams::default();
+        let p = NeuralTrackParams::default();
         let ctx = egui::Context::default();
         style(&ctx);
         let gui_inner = Arc::new(StubGui::default());
@@ -2612,7 +3142,7 @@ mod tests {
 
     #[test]
     fn clicking_a_slider_jumps_to_the_pointer() {
-        let p = NeuralMasterParams::default();
+        let p = NeuralTrackParams::default();
         let ctx = egui::Context::default();
         style(&ctx);
         let gui_inner = Arc::new(StubGui::default());
@@ -2655,7 +3185,7 @@ mod tests {
 
     #[test]
     fn applying_ai_bakes_in_the_target_trim() {
-        let p = NeuralMasterParams::default();
+        let p = NeuralTrackParams::default();
         let t = Telemetry::default();
         t.ai_output.store(3.0, Ordering::Relaxed);
         t.target_trim_db.store(-4.0, Ordering::Relaxed);
@@ -2685,7 +3215,7 @@ mod tests {
 
     #[test]
     fn a_factory_preset_sets_the_delivery_controls() {
-        let p = NeuralMasterParams::default();
+        let p = NeuralTrackParams::default();
         let gui_inner = Arc::new(StubGui::default());
         let gui = GuiContext::new(gui_inner.clone());
         let setter = gui.param_setter();
@@ -2716,6 +3246,9 @@ mod tests {
         expect(&p.ai_strength, club.ai_strength);
         expect(&p.glue, club.glue);
         expect(&p.width, club.width);
+        expect(&p.clip, club.clip);
+        expect(&p.mb_amount, club.mb_amount);
+        expect(&p.dyn_tone, club.dyn_tone);
         // Presets must not touch what the model or the user already decided.
         assert_eq!(value_of(p.input_db.as_ptr()), None);
         assert_eq!(value_of(p.low_db.as_ptr()), None);
@@ -2724,7 +3257,7 @@ mod tests {
 
     #[test]
     fn reference_reader_accepts_float_wav() {
-        let path = std::env::temp_dir().join("neural-master-ref-test.wav");
+        let path = std::env::temp_dir().join("neural-track-ref-test.wav");
         let frames = [[0.5f32, -0.5], [0.25, -0.25]];
         write_float_wav(&path, &frames, 48_000);
         let wav = read_reference_wav(&path).unwrap();
@@ -2735,7 +3268,7 @@ mod tests {
 
     #[test]
     fn reference_analysis_measures_a_ten_band_curve() {
-        let path = std::env::temp_dir().join("neural-master-ref-tone.wav");
+        let path = std::env::temp_dir().join("neural-track-ref-tone.wav");
         let frames: Vec<[f32; 2]> = (0..48_000)
             .map(|i| {
                 let s = 0.3 * (TAU * 1_000.0 * i as f32 / 48_000.0).sin();
@@ -2752,6 +3285,83 @@ mod tests {
         assert!(bands[peak] > -6.0, "{bands:?}");
     }
 
+    #[test]
+    fn a_reference_that_could_poison_the_audio_thread_is_rejected() {
+        let path = std::env::temp_dir().join("neural-track-ref-bad.wav");
+        let tone: Vec<[f32; 2]> = (0..48_000).map(|i| [0.3 * (TAU * 1_000.0 * i as f32 / 48_000.0).sin(); 2]).collect();
+        let check = |bad: Option<f32>, sample_rate: u32| {
+            let mut frames = tone.clone();
+            if let Some(bad) = bad {
+                frames[24_000][1] = bad;
+            }
+            write_float_wav(&path, &frames, sample_rate);
+            let result = analyze_reference(&path);
+            std::fs::remove_file(&path).ok();
+            result
+        };
+        assert!(check(None, 48_000).is_ok(), "the same file without the bad sample loads");
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(check(Some(bad), 48_000).unwrap_err().contains("NaN"), "{bad}");
+        }
+        // Finite but absurd: it may load, as long as the curve stays finite.
+        assert!(check(Some(f32::MAX), 48_000).map_or(true, |bands| bands.iter().all(|b| b.is_finite())));
+        for sample_rate in [0, 1, 7_999, 384_001, u32::MAX] {
+            assert!(check(None, sample_rate).unwrap_err().contains("sample rate"), "{sample_rate}");
+        }
+    }
+
+    #[test]
+    fn the_editor_goes_idle_on_silence_and_wakes_on_audio() {
+        let t = Arc::new(Telemetry::default());
+        let mut editor = NeuralTrackEditor {
+            gui_ctx: None,
+            params: Arc::new(NeuralTrackParams::default()),
+            telemetry: t.clone(),
+            reference: Arc::new(ReferenceTarget::default()),
+            spectrum: Spectrum::new(),
+            spec_in: Spectrum::new(),
+            scope: Vectorscope::new(),
+            meters: Meters::new(),
+            tracks: TrackLink::default(),
+            resize_pending: false,
+            since_advance: 0.0,
+            active: true,
+            idle_wake: IdleWake::default(),
+        };
+        let play = |amp: f32| {
+            for i in 0..crate::SCOPE_LEN {
+                let s = amp * (TAU * 1_000.0 * i as f32 / 48_000.0).sin();
+                t.scope_push(s, s);
+                t.scope_push_in(s, s);
+            }
+            t.peak_in.store(amp, Ordering::Relaxed);
+            t.peak_out.store(amp, Ordering::Relaxed);
+        };
+        play(0.5);
+        assert!(editor.advance(0.016), "audio is active");
+        assert!(editor.advance(0.004), "a frame too soon keeps the last answer");
+
+        // The host stops calling the plugin: the last picture stays, and the traces settle on it.
+        assert!((0..2_000).any(|_| !editor.advance(0.016)), "settles once the audio stops");
+        // The host keeps running, but on silence: the traces fall, then it goes idle again.
+        play(0.0);
+        assert!(editor.advance(0.016), "the traces are still falling");
+        assert!((0..2_000).any(|_| { play(0.0); !editor.advance(0.05) }), "silence goes idle");
+        assert!(editor.spectrum.db.iter().all(|db| *db < -100.0), "after the traces have fallen");
+        play(0.5);
+        assert!(editor.advance(0.2), "audio wakes it at the next poll");
+    }
+
+    #[test]
+    fn idle_frames_from_input_do_not_add_timers() {
+        let mut wake = IdleWake::default();
+        assert!(wake.due(10.0));
+        // Mouse moves between two polls find the timer already running.
+        assert!((1..19).all(|i| !wake.due(10.0 + f64::from(i) * 0.01)));
+        assert!(wake.due(10.2), "the timer's own frame starts the next one");
+        assert!(!wake.due(10.21));
+    }
+
     /// 32-bit IEEE float, stereo, the format the reference reader is most likely to see.
     fn write_float_wav(path: &std::path::Path, frames: &[[f32; 2]], sample_rate: u32) {
         let data_len = (frames.len() * 8) as u32;
@@ -2763,7 +3373,7 @@ mod tests {
         b.extend_from_slice(&3u16.to_le_bytes());
         b.extend_from_slice(&2u16.to_le_bytes());
         b.extend_from_slice(&sample_rate.to_le_bytes());
-        b.extend_from_slice(&(sample_rate * 8).to_le_bytes());
+        b.extend_from_slice(&sample_rate.wrapping_mul(8).to_le_bytes());
         b.extend_from_slice(&8u16.to_le_bytes());
         b.extend_from_slice(&32u16.to_le_bytes());
         b.extend_from_slice(b"data");

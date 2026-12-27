@@ -1,6 +1,6 @@
 # 마스터링 모델 학습용 공개 데이터셋 조사 (2026-11-11)
 
-Neural Master의 실데이터 학습 경로(`docs/real-data.md`의 `--data` CSV)에 쓸 수 있는
+Neural Track의 실데이터 학습 경로(`docs/real-data.md`의 `--data` CSV)에 쓸 수 있는
 공개 데이터셋 조사 결과. 조사 시점: 2026-11-11, 웹 검색 기반.
 
 ## 핵심 결론
@@ -104,7 +104,7 @@ transient_density, centroid, target_lufs` (Analyzer가 계산) +
    -40 dB, analyzer 플로어)에서는 피팅이 눈먼 상태가 되어 라벨이 오답이 됨 → 플러그인에도
    동일 클램프가 있으므로 이 구간은 별도 처리(또는 feature 범위 확장)가 필요.
    파이프라인: `data/fetch_sonicmaster.py` → `data/make_labels.py` →
-   `neural-master-train fit` (docs/real-data.md §2b).
+   `neural-track-train fit` (docs/real-data.md §2b).
 3. **3단계**: AlbumDB를 홀드아웃 평가 세트로 사용, MSRBench로 열화 복원 일반성 점검.
    상업화가 목표가 되면 XIM Audio 연구 라이선스 신청 또는 LANDR식 파트너십 검토.
 
