@@ -8,3 +8,6 @@ __pycache__/
 /data/ozone/
 /data/realdata-weights.rs
 /data/realdata-report.md
+
+# Internal agent memory
+.workbuddy-ai/
