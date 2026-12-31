@@ -747,7 +747,7 @@ impl Plugin for NeuralTrack {
 }
 
 impl ClapPlugin for NeuralTrack {
-    const CLAP_ID: &'static str = "com.eonaudio.neural-track";
+    const CLAP_ID: &'static str = "audio.eon.neural-track";
     const CLAP_DESCRIPTION: Option<&'static str> =
         Some("On-device neural mastering assistant with EQ, glue, width and ceiling");
     const CLAP_MANUAL_URL: Option<&'static str> = Some(Self::URL);

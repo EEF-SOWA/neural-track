@@ -194,7 +194,7 @@ impl Plugin for NeuralTrackSend {
 }
 
 impl ClapPlugin for NeuralTrackSend {
-    const CLAP_ID: &'static str = "com.eonaudio.neural-track-send";
+    const CLAP_ID: &'static str = "audio.eon.neural-track-send";
     const CLAP_DESCRIPTION: Option<&'static str> =
         Some("Measures a track and sends it to Neural Track for mix balance checks");
     const CLAP_MANUAL_URL: Option<&'static str> = Some(Self::URL);
